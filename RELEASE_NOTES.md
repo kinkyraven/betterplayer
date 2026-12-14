@@ -1,5 +1,10 @@
 # Release notes
 
+## 1.7.3
+
+- Remove videos from a playlist
+- Include several excluded videos at once
+
 ## 1.7.2
 
 - Fix frame generation not working on Windows
