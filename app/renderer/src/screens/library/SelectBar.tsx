@@ -1,5 +1,5 @@
 import * as DropdownMenu from '@radix-ui/react-dropdown-menu'
-import { EyeOff, FolderInput, ListPlus, Pin, PinOff, Plus, Tag, Undo2, X } from 'lucide-react'
+import { EyeOff, FolderInput, ListPlus, ListX, Pin, PinOff, Plus, Tag, Undo2, X } from 'lucide-react'
 import { useEffect, useMemo, useState } from 'react'
 import type { FolderNode } from '@shared/library'
 import { isPlaylist } from '@shared/library'
@@ -32,6 +32,9 @@ function Bar() {
   const moveToFolder = useLibrary((s) => s.moveToFolder)
   const createPlaylist = useLibrary((s) => s.createPlaylist)
   const addToPlaylist = useLibrary((s) => s.addToPlaylist)
+  const removeFromPlaylist = useLibrary((s) => s.removeFromPlaylist)
+  const playlistId = useLibrary((s) => s.playlistId)
+  const excluded = useLibrary((s) => s.filters.hidden === 'yes')
   const tags = useLibrary((s) => s.tags)
   const addTag = useLibrary((s) => s.addTag)
   const [naming, setNaming] = useState(false)
@@ -121,10 +124,22 @@ function Bar() {
           </DropdownMenu.Content>
         </DropdownMenu.Portal>
       </DropdownMenu.Root>
-      <Button disabled={none} className="btn-danger" onClick={() => void setHidden(list, true).then(clear)}>
-        <EyeOff />
-        {t('library.folder.excludeFromLibrary')}
-      </Button>
+      {excluded ? (
+        <Button disabled={none} onClick={() => void setHidden(list, false).then(clear)}>
+          <Undo2 />
+          {t('library.folder.includeInLibrary')}
+        </Button>
+      ) : playlistId !== null ? (
+        <Button disabled={none} onClick={() => void removeFromPlaylist(playlistId, list).then(clear)}>
+          <ListX />
+          {t('library.playlist.remove')}
+        </Button>
+      ) : (
+        <Button disabled={none} className="btn-danger" onClick={() => void setHidden(list, true).then(clear)}>
+          <EyeOff />
+          {t('library.folder.excludeFromLibrary')}
+        </Button>
+      )}
       <span className="sepv" />
       <IconButton label={t('common.done')} onClick={clear}>
         <X />

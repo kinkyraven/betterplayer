@@ -1,5 +1,5 @@
 import * as DropdownMenu from '@radix-ui/react-dropdown-menu'
-import { ArrowDown, ArrowUp, Blend, Ellipsis, ExternalLink, EyeOff, FolderOpen, Pencil, PencilRuler, Pin, PinOff, Tag, Undo2 } from 'lucide-react'
+import { ArrowDown, ArrowUp, Blend, Ellipsis, ExternalLink, EyeOff, FolderOpen, ListX, Pencil, PencilRuler, Pin, PinOff, Tag, Undo2 } from 'lucide-react'
 import { useEffect, useRef, useState, type FormEvent, type MouseEvent } from 'react'
 import { create } from 'zustand'
 import { isPlaylist, type MediaRow } from '@shared/library'
@@ -16,6 +16,7 @@ import { useEditor } from '@/state/editor'
 import { useT } from '@/state/i18n'
 import { useLibrary } from '@/state/library'
 import { useCreator } from '@/state/passthroughCreator'
+import { useSelect } from '@/state/select'
 import { canReorderPlaylist, movePlaylistRow } from './playlistDrag'
 import '@/components/ui/Prompt.css'
 
@@ -132,6 +133,10 @@ export function MediaMenu() {
               {playlistId !== null && <>
                 <DropdownMenu.Item className="item" disabled={!reorderable || position <= 0} onSelect={() => void movePlaylistRow(row, -1)}><ArrowUp />{t('library.playlist.moveEarlier')}</DropdownMenu.Item>
                 <DropdownMenu.Item className="item" disabled={!reorderable || position < 0 || position >= total - 1} onSelect={() => void movePlaylistRow(row, 1)}><ArrowDown />{t('library.playlist.moveLater')}</DropdownMenu.Item>
+                <DropdownMenu.Item className="item" disabled={position < 0} onSelect={() => void useLibrary.getState().removeFromPlaylist(playlistId, [row.id]).then(() => {
+                  const select = useSelect.getState()
+                  if (select.ids.has(row.id)) select.toggle(row.id)
+                })}><ListX />{t('library.playlist.remove')}</DropdownMenu.Item>
                 <DropdownMenu.Separator className="sep" />
               </>}
               <DropdownMenu.Item className="item" onSelect={() => void useLibrary.getState().setPinned([row.id], !row.pinned)}>

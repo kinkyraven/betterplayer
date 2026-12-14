@@ -109,6 +109,7 @@ interface LibraryState {
   createPlaylist: (name: string) => Promise<Playlist>
   deletePlaylist: (id: number) => Promise<void>
   addToPlaylist: (id: number, mediaIds: number[]) => Promise<void>
+  removeFromPlaylist: (id: number, mediaIds: number[]) => Promise<void>
   movePlaylistItems: (id: number, move: PlaylistMove) => Promise<void>
   tagFolder: (folder: NonNullable<MediaQuery['folder']>, tag: string) => Promise<void>
   addFolderToPlaylist: (playlistId: number, folder: NonNullable<MediaQuery['folder']>) => Promise<void>
@@ -628,6 +629,7 @@ export const useLibrary = create<LibraryState>()((set, get) => {
       await invoke('library:addToPlaylist', id, mediaIds)
       await get().refresh()
     },
+    removeFromPlaylist: (id, mediaIds) => invoke('library:removeFromPlaylist', id, mediaIds),
     movePlaylistItems: async (id, move) => {
       const state = get()
       if (state.movingPlaylist !== null || state.playlistId !== id || state.search.trim() || Object.values(state.filters).some(v => v !== undefined && (!Array.isArray(v) || v.length > 0))) return

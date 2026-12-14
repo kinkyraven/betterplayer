@@ -1144,6 +1144,7 @@
   "library.playlist.playError": "Couldn't play playlist",
   "library.playlist.playShuffled": "Play shuffled",
   "library.playlist.playbackOptions": "Playback options",
+  "library.playlist.remove": "Remove from playlist",
   "library.playlist.reorder": "Reorder",
   "library.playlist.reorderError": "Couldn't reorder playlist",
   "library.playlist.reorderUnavailable": "Reordering unavailable",
