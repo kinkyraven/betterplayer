@@ -6,7 +6,7 @@ import { Modal } from '@/components/ui/Modal'
 import { cx } from '@/lib/cx'
 import { isFree, useAccount } from '@/state/account'
 import { useT } from '@/state/i18n'
-import { useUi } from '@/state/ui'
+import { useUi, type Utility } from '@/state/ui'
 import { Matcher } from './Matcher'
 import { PassthroughCreator } from './PassthroughCreator'
 import { TagManager } from './TagManager'
@@ -18,18 +18,17 @@ const TOOLS = [
   { id: 'tags', label: 'utilities.tags', icon: Tags, screen: TagManager, supporter: true },
   { id: 'passthrough', label: 'utilities.passthrough', icon: Blend, screen: PassthroughCreator, supporter: true },
 ] as const satisfies ReadonlyArray<{
-  id: string
+  id: Utility
   label: MessageKey
   icon: LucideIcon
   screen: ComponentType
   supporter: boolean
 }>
 
-type ToolId = (typeof TOOLS)[number]['id']
-
 export function UtilitiesScreen() {
   const t = useT()
-  const [current, setCurrent] = useState<ToolId>('matcher')
+  const current = useUi((s) => s.utility)
+  const openUtility = useUi((s) => s.openUtility)
   const [alpha, setAlpha] = useState(false)
   const setScreen = useUi((s) => s.setScreen)
   const free = useAccount(isFree)
@@ -42,7 +41,7 @@ export function UtilitiesScreen() {
         <ul>
           {TOOLS.map((tool) => (
             <li key={tool.id}>
-              <button type="button" className={cx('side-row', tool.id === current && 'on')} onClick={() => setCurrent(tool.id)} aria-current={tool.id === current ? 'true' : undefined}>
+              <button type="button" className={cx('side-row', tool.id === current && 'on')} onClick={() => openUtility(tool.id)} aria-current={tool.id === current ? 'true' : undefined}>
                 <tool.icon />
                 {t(tool.label)}
                 {tool.supporter && free && <Lock className="util-lock" aria-label={t('common.supporterOnly')} />}

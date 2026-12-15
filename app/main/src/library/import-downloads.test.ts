@@ -8,7 +8,8 @@ import { ScriptScanner } from './scripts'
 vi.mock('electron', () => ({ net: {}, ipcMain: { on: vi.fn(), removeListener: vi.fn() }, WebContentsView: vi.fn() }))
 vi.mock('../i18n', () => ({ t: (key: string) => key }))
 vi.mock('./probe', () => ({ probe: vi.fn(async () => ({ durationMs: 1000, width: 32, height: 18, codec: 'h264' })) }))
-vi.mock('./thumbs', () => ({
+vi.mock('./thumbs', async (original) => ({
+  ...await original<typeof import('./thumbs')>(),
   ThumbQueue: class {
     file() { return '' }
     pending() { return 0 }

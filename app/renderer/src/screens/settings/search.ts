@@ -5,7 +5,7 @@ import { categoryFor, PAGE_LABELS, settingTarget, type SettingDescriptor, type S
 const fields: Partial<Record<SettingsPageId, readonly [readonly MessageKey[], readonly MessageKey[]]>> = {
   appearance: [[...(LANGUAGE_CHOICE ? (['settings.appearance.language'] as const) : []), 'settings.appearance.mode', 'settings.appearance.reduceTransparency', 'settings.appearance.startInMediaCentre', 'settings.appearance.accent', 'settings.appearance.tint', 'settings.appearance.continueRow', 'settings.appearance.axisBadges'], []],
   'media-centre': [['settings.mediaCentre.buttonHints', 'settings.mediaCentre.backdrop'], []],
-  shortcuts: [['settings.search.shortcutBindings', 'settings.shortcuts.reset'], []],
+  shortcuts: [['settings.search.shortcutBindings', 'input.action.devicesL0Top', 'input.action.devicesL0Bottom', 'settings.shortcuts.reset'], []],
   playback: [['settings.playback.suggestions', 'settings.playback.gapSkip'], []],
   video: [
     ['settings.video.upscaling', 'settings.video.frameGeneration', 'settings.video.compareWith'],
@@ -131,7 +131,7 @@ const fields: Partial<Record<SettingsPageId, readonly [readonly MessageKey[], re
   support: [['settings.support.become'], []],
   maintenance: [['settings.maintenance.settingsFile', 'settings.maintenance.firstTimeSetup'], []],
   about: [['settings.search.version', 'settings.about.checkForUpdates', 'settings.about.restartToUpdate', 'settings.support.recentReleases'], []],
-  tagging: [['settings.tagging.autoTagging', 'settings.tagging.tagServers', 'settings.tagging.taggerDownload'], ['settings.tagging.recalculateTags']],
+  tagging: [['settings.tagging.autoTagging', 'settings.tagging.tagServers', 'settings.tagging.taggerDownload', 'settings.tagging.manage'], ['settings.tagging.recalculateTags']],
 }
 const aliases: Partial<Record<SettingsPageId, readonly MessageKey[]>> = {
   axes: ['devices.output.axes', 'settings.search.alias.tcode', 'settings.search.alias.outputDefaults'],
@@ -145,6 +145,13 @@ const aliases: Partial<Record<SettingsPageId, readonly MessageKey[]>> = {
   about: ['settings.search.alias.releaseNotes'],
 }
 const fieldAliases: Partial<Record<`${SettingsPageId}:${MessageKey}`, readonly MessageKey[]>> = {
+  'devices:settings.devices.manage': [
+    'devices.wizard.tile.bluetooth', 'devices.wizard.tile.bluetoothSub', 'devices.output.features',
+    'devices.feature.vibrate', 'devices.output.vibration', 'settings.search.alias.vibrator', 'tracking.override.strokeSpeed',
+  ],
+  'tagging:settings.tagging.manage': ['settings.search.alias.blockTags'],
+  'tagging:settings.tagging.autoTagging': ['utilities.tags.stopAutoTag'],
+  'axes:settings.axes.speedLimit': ['tracking.override.strokeSpeed'],
   'video:settings.video.preset': ['settings.search.alias.neuralPreset', 'settings.search.alias.dlssPreset'],
   'video:settings.video.style': ['settings.search.alias.neuralStyle'],
   'tracking:settings.tracking.fill': ['settings.search.alias.scriptsOnly', 'settings.search.alias.turnOffAi'],

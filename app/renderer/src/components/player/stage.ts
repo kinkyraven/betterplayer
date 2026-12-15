@@ -612,9 +612,13 @@ class Stage {
     }
   }
 
+  private get textureFits() {
+    return this.texW === client.width && this.texH === client.height && this.texHalf === client.half
+  }
+
   private ensureTexture() {
     const { gl, canvas } = this
-    if (this.tex && this.texW === client.width && this.texH === client.height && this.texHalf === client.half) return
+    if (this.tex && this.textureFits) return
     const old = this.hasFrame && !(this.pending && this.maskOn) ? this.tex : null
     if (this.tex && !old) gl.deleteTexture(this.tex)
     this.texW = client.width
@@ -726,7 +730,7 @@ class Stage {
     if ((this.slot || this.headset) && this.presenting && !this.lost) {
       const vw = client.engine.videoWidth()
       const vh = client.engine.videoHeight()
-      if (this.resizeRetryAt || (vw > 0 && vh > 0 && (vw !== this.fitted.w || vh !== this.fitted.h)) || tracksFrames() !== this.whole) this.layout()
+      if (this.resizeRetryAt || !this.textureFits || (vw > 0 && vh > 0 && (vw !== this.fitted.w || vh !== this.fitted.h)) || tracksFrames() !== this.whole) this.layout()
       const buffer = client.acquireFrame()
       const now = performance.now()
       const bytes = this.texW * this.texH * 4

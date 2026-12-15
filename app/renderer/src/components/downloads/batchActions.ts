@@ -27,6 +27,6 @@ export async function playMedia(mediaId: number) {
 }
 
 export function matchVideo() {
-  useUi.getState().setScreen('utilities')
+  useUi.getState().openUtility('matcher')
   void useMatcher.getState().scan()
 }

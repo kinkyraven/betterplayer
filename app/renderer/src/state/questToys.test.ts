@@ -35,7 +35,7 @@ const amplitude = (value: number) => ({ ...defaultAxisSettings('L0'), amplitude:
 describe('startQuestToys', () => {
   const QUEST = '192.168.1.40'
   const TWELVE = 'D:/v/Twelve.mp4'
-  const PLAYING: FollowState = { kind: 'quest', address: `${QUEST}:23554`, status: 'connected', path: 'http://192.168.1.10:8420/media/12', playing: true, timeMs: 0, durationMs: 0, rate: 1 }
+  const PLAYING: FollowState = { kind: 'quest', fileId: 1, address: `${QUEST}:23554`, status: 'connected', path: 'http://192.168.1.10:8420/media/12', playing: true, timeMs: 0, durationMs: 0, rate: 1 }
   let saved: Record<string, PerVideoSettings>
   const settle = () => new Promise((done) => setImmediate(done))
   const lastToys = () => invoke.mock.calls.filter(([channel]) => channel === 'remote:toys').at(-1)

@@ -100,6 +100,8 @@ pub struct Mixer {
     external: [Option<f64>; Axis::COUNT],
     fallback: [Fallback; Axis::COUNT],
     live: [Option<f64>; Axis::COUNT],
+    parked: Option<bool>,
+    waiting_for_glide: bool,
     state: [AxisState; Axis::COUNT],
     driven: [bool; Axis::COUNT],
     live_orbit: Orbit,
@@ -130,6 +132,8 @@ impl Mixer {
             external: [None; Axis::COUNT],
             fallback: std::array::from_fn(|_| Fallback::None),
             live: [None; Axis::COUNT],
+            parked: None,
+            waiting_for_glide: false,
             state: std::array::from_fn(|_| AxisState::default()),
             driven: [false; Axis::COUNT],
             live_orbit: Orbit::default(),
@@ -250,6 +254,7 @@ impl Mixer {
         let i = axis.index();
         let cfg = &self.settings[i];
         if !cfg.enabled
+            || (axis == Axis::L0 && self.parked.is_some())
             || self.external[i].is_some()
             || self.live[i].is_some()
             || cfg.provider != Provider::None
@@ -273,6 +278,9 @@ impl Mixer {
     }
 
     pub fn set_settings(&mut self, axis: Axis, settings: AxisSettings) {
+        if axis == Axis::L0 && !settings.enabled {
+            self.park_stroke(None);
+        }
         self.settings[axis.index()] = settings;
     }
 
@@ -282,7 +290,7 @@ impl Mixer {
 
     pub fn set_source(&mut self, axis: Axis, value: Option<f64>) {
         let i = axis.index();
-        if value.is_some() && self.external[i].is_none() {
+        if value.is_some() && self.external[i].is_none() && !(axis == Axis::L0 && self.stroke_parked()) {
             let st = &mut self.state[i];
             st.ramp_from = st.last;
             st.ramp_ms = 0.0;
@@ -304,7 +312,29 @@ impl Mixer {
     }
 
     pub fn set_live(&mut self, axis: Axis, value: Option<f64>) {
+        if axis == Axis::L0 && value.is_some() {
+            self.park_stroke(None);
+        }
         self.live[axis.index()] = value.map(|v| v.clamp(0.0, 1.0));
+    }
+
+    pub fn park_stroke(&mut self, top: Option<bool>) {
+        if self.parked == top { return; }
+        self.parked = top;
+        self.waiting_for_glide = false;
+        let st = &mut self.state[Axis::L0.index()];
+        st.ramp_from = st.last;
+        st.ramp_ms = 0.0;
+        st.ramp_len_ms = 300.0;
+        st.ramp_onset = true;
+    }
+
+    pub fn stroke_parked(&self) -> bool {
+        self.parked.is_some()
+    }
+
+    pub fn wait_for_glide(&mut self, waiting: bool) {
+        self.waiting_for_glide = waiting;
     }
 
     pub fn ramping(&self, axis: Axis) -> bool {
@@ -313,7 +343,8 @@ impl Mixer {
     }
 
     pub fn resync(&mut self) {
-        for s in &mut self.state {
+        for (i, s) in self.state.iter_mut().enumerate() {
+            if i == Axis::L0.index() && self.parked.is_some() { continue; }
             s.ramp_from = s.last;
             s.ramp_ms = 0.0;
             s.ramp_len_ms = self.sync_ms;
@@ -427,6 +458,15 @@ impl Mixer {
             (None, p) => p,
         };
 
+        if axis == Axis::L0 {
+            if let Some(top) = self.parked {
+                if self.waiting_for_glide {
+                    self.driven[i] = true;
+                    return st.last;
+                }
+                value = Some(if top { 1.0 } else { 0.0 });
+            }
+        }
         self.driven[i] = value.is_some() || self.live[i].is_some();
 
         if value.is_some() {
@@ -672,6 +712,41 @@ mod tests {
         let f = m.tick(250.0, 10.0);
         assert!((f[Axis::L0.index()] - 0.65).abs() < 1e-9, "{}", f[0]);
         assert_eq!(f[Axis::R0.index()], 0.5);
+    }
+
+    #[test]
+    fn parking_uses_physical_endpoints_and_reverses_from_the_current_position() {
+        let mut m = Mixer::new();
+        m.set_settings(Axis::L0, AxisSettings {
+            min: 0.2, max: 0.8, invert: true, speed_limit: 0.0, ..AxisSettings::default()
+        });
+        m.park_stroke(Some(true));
+        assert!((m.tick(0.0, 150.0)[0] - 0.65).abs() < 1e-9);
+        m.resync();
+        m.park_stroke(Some(true));
+        assert!((m.tick(0.0, 150.0)[0] - 0.8).abs() < 1e-9);
+        assert!((m.tick(0.0, 5000.0)[0] - 0.8).abs() < 1e-9);
+        m.park_stroke(Some(false));
+        assert!((m.tick(0.0, 150.0)[0] - 0.5).abs() < 1e-9);
+        m.park_stroke(Some(true));
+        assert!((m.tick(0.0, 150.0)[0] - 0.65).abs() < 1e-9);
+        m.park_stroke(Some(false));
+        assert!((m.tick(0.0, 300.0)[0] - 0.2).abs() < 1e-9);
+    }
+
+    #[test]
+    fn parking_respects_speed_and_releases_to_the_script() {
+        let mut m = Mixer::new();
+        m.set_scripts([(Axis::L0, script(&[(0.0, 0.0), (1000.0, 0.0)]))]);
+        m.set_settings(Axis::L0, AxisSettings { speed_limit: 1.0, ..AxisSettings::default() });
+        m.park_stroke(Some(true));
+        assert!((m.tick(0.0, 300.0)[0] - 0.8).abs() < 1e-9);
+        assert_eq!(m.tick(0.0, 200.0)[0], 1.0);
+        m.set_settings(Axis::L0, AxisSettings::default());
+        assert!(m.next_keyframe(Axis::L0, 0.0).is_none());
+        m.park_stroke(None);
+        assert_eq!(m.tick(0.0, 1000.0)[0], 0.0);
+        assert!(m.next_keyframe(Axis::L0, 0.0).is_some());
     }
 
     #[test]

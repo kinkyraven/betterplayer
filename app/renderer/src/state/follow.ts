@@ -35,6 +35,7 @@ interface FollowStore {
   state: FollowState | null
   reached: boolean
   matched: { path: string; title: string } | null
+  scriptStatus: 'selected' | 'missing' | 'error' | null
   halted: FollowHalt | null
   setKind: (kind: FollowKind) => void
   setHost: (host: string) => void
@@ -99,6 +100,7 @@ function onOwnServer(url: string, status: RemoteStatus): boolean {
 export const useFollow = create<FollowStore>()((set, get) => {
   const save = () => localStorage.setItem(STORAGE_KEY, JSON.stringify({ kind: get().kind, host: get().host }))
   let lastPath: string | null | undefined
+  let loading: AbortController | undefined
   let wasPlaying = false
   let followedPlay = false
   const streamed = new Map<string, { session: string; at: number }>()
@@ -123,18 +125,18 @@ export const useFollow = create<FollowStore>()((set, get) => {
     const served = id !== null && (await servedHere(path)) ? await invoke('library:media', id) : null
     return served ?? (await invoke('library:byPath', path)) ?? (await invoke('library:byTitle', fileTitle(path)))
   }
-  const resolve = async (path: string) => {
-    const local = await find(path)
-    if (get().state?.path !== path) return
-    const target = local?.path ?? path
+  const resolve = async (path: string, fileId: number, signal: AbortSignal) => {
     try {
+      const local = await find(path)
+      if (signal.aborted) return
+      const target = local?.path ?? path
       const quest = local !== null && get().kind === 'quest'
       const [folders, video, fed] = await Promise.all([
         invoke('library:scriptFolders', target),
-        local ? invoke('video:get', local.path) : null,
+        local || !isUrl(target) ? invoke('video:get', target) : null,
         quest ? invoke('quest:reencoded', local.id).catch(() => false) : false,
       ])
-      if (get().state?.path !== path) return
+      if (signal.aborted) return
       applyVideoToEngine(video)
       if (local) void loadEstimAudio(local.path, () => video?.estimAudio)
       const host = get().host
@@ -143,28 +145,31 @@ export const useFollow = create<FollowStore>()((set, get) => {
       followedFile = quest ? local.path : null
       engine.followFile(followedFile, feeding)
       syncFrames()
-      const info = await engine.loadScripts(target, undefined, folders)
-      if (get().state?.path !== path) return
-      set({ matched: local ? { path: local.path, title: local.title } : null })
+      const info = await engine.loadScripts(target, video?.variants, folders, signal, fileId)
+      if (signal.aborted) return
+      set({ matched: local ? { path: local.path, title: local.title } : null, scriptStatus: info.scripts.some((s) => s.selected) ? 'selected' : 'missing' })
       if (local && get().kind === 'quest' && !isUrl(local.path)) {
         const scripted = TRACK_AXIS_IDS.filter((id) => info.scripts.some((s) => s.axis === id && s.selected))
         void useTracking.getState().followHeadset({ media: local, scripted })
       }
     } catch {
-      set({ matched: null })
+      if (!signal.aborted) set({ matched: null, scriptStatus: 'error' })
+    } finally {
+      if (loading?.signal === signal) loading = undefined
     }
   }
   const begin = (kind: FollowKind, host: string, quest: QuestHello | null, played = false) => {
     if (usePlayer.getState().path) usePlayer.getState().close()
     followedPlay = played
     engine.follow(kind, host.trim() || '127.0.0.1', quest?.port)
+    loading?.abort()
     clearEstimAudio()
     lastPath = undefined
     lostFeed = null
     wasPlaying = true
     const { halted } = get()
     const keep = halted !== null && kind === 'quest' && halted.host === host
-    set({ kind, host, quest, state: engine.followState(), reached: false, matched: null, halted: keep ? halted : null })
+    set({ kind, host, quest, state: engine.followState(), reached: false, matched: null, scriptStatus: null, halted: keep ? halted : null })
   }
   const automatic = () => get().kind === 'quest' || followedPlay
   const free = (followingIt: boolean) => {
@@ -180,6 +185,7 @@ export const useFollow = create<FollowStore>()((set, get) => {
     state: null,
     reached: false,
     matched: null,
+    scriptStatus: null,
     halted: null,
     setKind: (kind) => {
       set({ kind })
@@ -211,6 +217,7 @@ export const useFollow = create<FollowStore>()((set, get) => {
       begin(kind, host, null, true)
     },
     stop: () => {
+      loading?.abort()
       const { kind, host, quest } = get()
       const key = `${kind}@${host.trim()}`
       const video = streamed.get(key)
@@ -226,20 +233,22 @@ export const useFollow = create<FollowStore>()((set, get) => {
       engine.unload()
       clearEstimAudio()
       applyVideoToEngine(null)
-      set({ state: null, matched: null, halted: null, ...(wasAutomatic ? { ...loadSetup(), quest: null } : {}) })
+      set({ state: null, matched: null, scriptStatus: null, halted: null, ...(wasAutomatic ? { ...loadSetup(), quest: null } : {}) })
     },
     update: (state) => {
       const path = state?.path ?? null
-      if (path !== lastPath) {
+      if (path !== lastPath || state?.fileId !== get().state?.fileId) {
         lastPath = path
+        loading?.abort()
+        set({ matched: null, scriptStatus: null })
         clearEstimAudio()
         reencoded = null
         void useTracking.getState().followHeadset(null)
         syncFrames()
-        if (path) void resolve(path)
-        else if (state) {
-          engine.unload()
-          set({ matched: null })
+        if (state) engine.unload()
+        if (path && state) {
+          loading = new AbortController()
+          void resolve(path, state.fileId, loading.signal)
         }
       }
       const playing = state?.playing ?? false

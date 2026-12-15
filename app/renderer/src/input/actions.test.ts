@@ -1,18 +1,20 @@
 import { beforeEach, expect, it, vi } from 'vitest'
 
 const state = vi.hoisted(() => ({
+  parkStroke: vi.fn(() => true),
+  pause: vi.fn(),
   ui: { screen: 'library', stripHiddenFor: null as string | null },
   player: { path: '/video.mp4' as string | null, snapshot: { loaded: true, paused: false, rate: 1 }, togglePlay: vi.fn(), seekBy: vi.fn(), stepBookmark: vi.fn(), chooseRate: vi.fn() },
   tracking: { playbackBaseRate: null as number | null },
   editor: { open: false, togglePlay: vi.fn() },
   devices: { held: false, setHeld: vi.fn() },
 }))
-vi.mock('@/engine/client', () => ({ enhanceCapabilities: {} }))
+vi.mock('@/engine/client', () => ({ enhanceCapabilities: {}, engine: { parkStroke: state.parkStroke } }))
 vi.mock('@/state/gapSkip', () => ({ skipGap: vi.fn() }))
 vi.mock('@/state/estimAudio', () => ({ stepEstimAudioVolume: vi.fn() }))
 vi.mock('@/state/devices', () => ({ useDevices: { getState: () => state.devices } }))
 vi.mock('@/state/editor', () => ({ useEditor: { getState: () => state.editor } }))
-vi.mock('@/state/player', () => ({ usePlayer: { getState: () => state.player } }))
+vi.mock('@/state/player', () => ({ usePlayer: { getState: () => ({ ...state.player, pause: state.pause }) } }))
 vi.mock('@/state/tracking', () => ({ useTracking: { getState: () => state.tracking } }))
 vi.mock('@/state/session', () => ({ useSession: { getState: () => ({}) } }))
 vi.mock('@/state/settings', () => ({ useSettings: { getState: () => ({}) } }))
@@ -49,6 +51,35 @@ it('holds and resumes devices without touching playback', () => {
   dispatch('s')
   expect(state.devices.setHeld).toHaveBeenLastCalledWith(false)
   expect(state.player.togglePlay).not.toHaveBeenCalled()
+})
+
+it('parks L0 at either endpoint, pausing only active playback on an accepted move', () => {
+  setBindings({ t: 'Devices.L0.Top', b: 'Devices.L0.Bottom' })
+  state.parkStroke.mockReturnValueOnce(false)
+  dispatch('t')
+  expect(state.pause).not.toHaveBeenCalled()
+  dispatch('b')
+  expect(state.parkStroke).toHaveBeenLastCalledWith(false)
+  expect(state.pause).toHaveBeenCalledOnce()
+  state.player.snapshot.paused = true
+  dispatch('t')
+  state.player.path = null
+  state.player.snapshot.loaded = false
+  dispatch('t')
+  expect(state.parkStroke.mock.calls).toEqual([[true], [false], [true], [true]])
+  expect(state.pause).toHaveBeenCalledOnce()
+})
+
+it('ignores endpoint keys while held, in the editor or controlling external media', () => {
+  setBindings({ t: 'Devices.L0.Top' })
+  state.devices.held = true
+  expect(dispatch('t')).toBe(false)
+  state.devices.held = false
+  for (const screen of ['editor', 'game', 'browser']) {
+    state.ui.screen = screen
+    expect(dispatch('t')).toBe(false)
+  }
+  expect(state.parkStroke).not.toHaveBeenCalled()
 })
 
 it('does not consume Space without loaded media', () => {

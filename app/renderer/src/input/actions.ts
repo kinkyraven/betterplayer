@@ -1,5 +1,5 @@
 import type { MessageKey } from '@shared/i18n'
-import { enhanceCapabilities } from '@/engine/client'
+import { engine, enhanceCapabilities } from '@/engine/client'
 import { skipGap } from '@/state/gapSkip'
 import { useDevices } from '@/state/devices'
 import { useEditor } from '@/state/editor'
@@ -23,6 +23,12 @@ interface Action {
 function toggleUpscaling() {
   const current = useSettings.getState().settings?.upscaling.upscaler
   usePlayer.getState().setUpscaling({ upscaler: current !== 'off' ? 'off' : enhanceCapabilities.vsr ? 'rtx' : enhanceCapabilities.appleVsr ? 'apple' : 'fsr' })
+}
+
+function parkStroke(top: boolean) {
+  if (!engine.parkStroke(top)) return
+  const player = usePlayer.getState()
+  if (player.path && !player.snapshot.paused) player.pause()
 }
 
 function toggleFrameGen() {
@@ -64,6 +70,8 @@ export const ACTIONS = {
   'Media.Offset.EarlierLong': player('input.action.mediaOffsetEarlierLong', () => usePlayer.getState().setGlobalOffset(usePlayer.getState().video.globalOffsetMs - 100)),
   'Media.Offset.LaterLong': player('input.action.mediaOffsetLaterLong', () => usePlayer.getState().setGlobalOffset(usePlayer.getState().video.globalOffsetMs + 100)),
   'Devices.Hold.Toggle': anywhere('input.action.devicesHoldToggle', () => useDevices.getState().setHeld(!useDevices.getState().held)),
+  'Devices.L0.Top': anywhere('input.action.devicesL0Top', () => parkStroke(true)),
+  'Devices.L0.Bottom': anywhere('input.action.devicesL0Bottom', () => parkStroke(false)),
   'Estim.Volume.Up': anywhere('input.action.estimAudioVolumeUp', () => stepEstimAudioVolume(1)),
   'Estim.Volume.Down': anywhere('input.action.estimAudioVolumeDown', () => stepEstimAudioVolume(-1)),
   'Video.Upscaling.Toggle': anywhere('input.action.videoUpscalingToggle', toggleUpscaling),
@@ -188,6 +196,9 @@ export function actionAvailable(id: ActionId): boolean {
   const where = ACTIONS[id].where
   const ui = useUi.getState()
   const screen = ui.screen
+  if (id === 'Devices.L0.Top' || id === 'Devices.L0.Bottom') {
+    return !useDevices.getState().held && screen !== 'editor' && screen !== 'browser' && screen !== 'game'
+  }
   if (id === 'Media.PlayPause.Toggle') {
     const { path, snapshot } = usePlayer.getState()
     const stripOpen = path !== null && path !== ui.stripHiddenFor

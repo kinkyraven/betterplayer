@@ -36,10 +36,10 @@ vi.mock('./vr', () => ({ useVr: { getState: () => vr } }))
 vi.mock('./tracking', () => ({ useTracking: { getState: () => tracking } }))
 
 const QUEST = '192.168.1.40'
-const CONNECTING: FollowState = { kind: 'quest', address: `${QUEST}:23554`, status: 'connecting', playing: false, timeMs: 0, durationMs: 0, rate: 1 }
+const CONNECTING: FollowState = { kind: 'quest', fileId: 1, address: `${QUEST}:23554`, status: 'connecting', playing: false, timeMs: 0, durationMs: 0, rate: 1 }
 const SERVER: RemoteStatus = { running: true, port: 8420, urls: ['http://192.168.1.10:8420'] }
 const TWELVE = { id: 12, path: 'D:/v/Twelve.mp4', title: 'Twelve' }
-const TWELVE_SETTINGS = { globalOffsetMs: -40, axes: { L0: { amplitude: 1.5 } } }
+const TWELVE_SETTINGS = { globalOffsetMs: -40, axes: { L0: { amplitude: 1.5 } }, variants: { L0: 'slow' } }
 const ELSEWHERE = { id: 30, path: 'http://192.168.1.77:8420/media/12', title: 'Elsewhere' }
 const STASHED = { id: 14, path: 'http://stash:9999/scene/5/stream', title: 'Stashed' }
 const A = 'http://192.168.1.10:8420/media/12'
@@ -74,9 +74,9 @@ beforeEach(async () => {
     if (channel === 'remote:status') return SERVER
     if (channel === 'remote:source') return { source, connected: source !== '', error: null }
     if (channel === 'library:media') return args[0] === 12 ? TWELVE : args[0] === STASHED.id ? STASHED : null
-    if (channel === 'library:byPath') return args[0] === ELSEWHERE.path ? ELSEWHERE : null
+    if (channel === 'library:byPath') return args[0] === TWELVE.path ? TWELVE : args[0] === ELSEWHERE.path ? ELSEWHERE : null
     if (channel === 'library:scriptFolders') return []
-    if (channel === 'video:get') return args[0] === TWELVE.path ? TWELVE_SETTINGS : null
+    if (channel === 'video:get') return args[0] === TWELVE.path || args[0] === '/unlisted.mp4' ? TWELVE_SETTINGS : null
     if (channel === 'quest:reencoded') return reencoded.has(args[0] as number)
     return null
   })
@@ -279,6 +279,82 @@ describe('a Quest Stop', () => {
   })
 })
 
+it('loads the saved script variant when Whirligig reports a local library path', async () => {
+  store().setKind('whirligig')
+  store().start()
+  store().update({ ...CONNECTING, kind: 'whirligig', address: '127.0.0.1:2000', status: 'connected', playing: true, path: TWELVE.path })
+  await flush()
+  expect(native.loadScripts).toHaveBeenCalledWith(TWELVE.path, TWELVE_SETTINGS.variants, [], expect.any(AbortSignal), 1)
+})
+
+describe('followed scripts', () => {
+  it('keeps settings for an unlisted file and reloads when a fast switch returns to it', async () => {
+    store().start()
+    poll('/unlisted.mp4', true)
+    await flush()
+    expect(native.loadScripts).toHaveBeenCalledWith('/unlisted.mp4', TWELVE_SETTINGS.variants, [], expect.any(AbortSignal), 1)
+    store().update({ ...CONNECTING, status: 'connected', path: '/unlisted.mp4', playing: true, fileId: 3 })
+    await flush()
+    expect(native.loadScripts).toHaveBeenLastCalledWith('/unlisted.mp4', TWELVE_SETTINGS.variants, [], expect.any(AbortSignal), 3)
+  })
+
+  it('reports selected scripts independently of a library match and resets on a change', async () => {
+    store().start()
+    poll('/other.mp4', true)
+    expect(store().scriptStatus).toBeNull()
+    await flush()
+    expect(store()).toMatchObject({ matched: null, scriptStatus: 'selected' })
+    native.loadScripts.mockResolvedValueOnce({ path: TWELVE.path, scripts: [{ axis: 'L0', selected: false }] })
+    poll(TWELVE.path, true)
+    expect(store().scriptStatus).toBeNull()
+    await flush()
+    expect(store()).toMatchObject({ matched: { path: TWELVE.path }, scriptStatus: 'missing' })
+    poll(undefined, false)
+    expect(store()).toMatchObject({ matched: null, scriptStatus: null })
+  })
+
+  it('reports failed library lookups and script loads', async () => {
+    store().start()
+    poll(TWELVE.path, true)
+    await flush()
+    native.unload.mockClear()
+    invoke.mockRejectedValueOnce(new Error('lookup failed'))
+    poll('/other.mp4', true)
+    expect(native.unload).toHaveBeenCalledOnce()
+    await flush()
+    expect(store().scriptStatus).toBe('error')
+    native.loadScripts.mockRejectedValueOnce(new Error('load failed'))
+    poll(TWELVE.path, true)
+    await flush()
+    expect(store().scriptStatus).toBe('error')
+  })
+
+  it.each(['change video', 'restart', 'stop'] as const)('aborts a pending scan on %s and ignores its late result', async (action) => {
+    let finish!: () => void
+    const pending = new Promise<void>((resolve) => { finish = resolve })
+    native.loadScripts.mockImplementationOnce(async () => {
+      await pending
+      if (action === 'change video') throw new Error('cancelled')
+      return { path: TWELVE.path, scripts: [] }
+    })
+    store().start()
+    poll(TWELVE.path, true)
+    await flush()
+    expect(native.loadScripts).toHaveBeenCalledOnce()
+    if (action === 'stop') store().stop()
+    else if (action === 'restart') {
+      store().start()
+      poll(TWELVE.path, true)
+    } else poll('/other.mp4', true)
+    expect(native.loadScripts).toHaveBeenNthCalledWith(1, TWELVE.path, TWELVE_SETTINGS.variants, [], expect.objectContaining({ aborted: true }), 1)
+    await flush()
+    finish()
+    await flush()
+    expect(store().scriptStatus).toBe(action === 'stop' ? null : 'selected')
+    expect(store().matched?.path).toBe(action === 'restart' ? TWELVE.path : undefined)
+  })
+})
+
 describe('a served URL', () => {
   const matched = async (path: string) => {
     poll(path, true)
@@ -320,8 +396,10 @@ describe('a served URL', () => {
     hello('s1')
     expect(await matched(A)).toBe('Twelve')
     expect(applyVideoToEngine).toHaveBeenLastCalledWith(TWELVE_SETTINGS)
+    expect(native.loadScripts).toHaveBeenLastCalledWith(TWELVE.path, TWELVE_SETTINGS.variants, [], expect.any(AbortSignal), 1)
     expect(await matched(B)).toBeNull()
     expect(applyVideoToEngine).toHaveBeenLastCalledWith(null)
+    expect(native.loadScripts).toHaveBeenLastCalledWith(B, undefined, [], expect.any(AbortSignal), 1)
     await matched(A)
     store().stop()
     expect(applyVideoToEngine).toHaveBeenLastCalledWith(null)

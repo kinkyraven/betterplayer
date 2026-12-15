@@ -9,6 +9,7 @@ export { TV_TABS, type TvTab } from './tvNav'
 
 export const SCREENS = ['library', 'player', 'session', 'browser', 'game', 'dom', 'editor', 'devices', 'utilities', 'settings', 'admin'] as const
 export type Screen = (typeof SCREENS)[number]
+export type Utility = 'matcher' | 'tags' | 'passthrough'
 
 export const SCREEN_LABEL: Record<Screen, MessageKey> = {
   library: 'screen.library',
@@ -26,6 +27,8 @@ export const SCREEN_LABEL: Record<Screen, MessageKey> = {
 
 interface UiState extends TvNav {
   screen: Screen
+  utility: Utility
+  openUtility: (utility: Utility) => void
   previous: Screen
   fullscreen: boolean
   reduceTransparency: boolean
@@ -53,6 +56,11 @@ interface UiState extends TvNav {
 
 export const useUi = create<UiState>()((set, get) => ({
   screen: 'library',
+  utility: 'matcher',
+  openUtility: (utility) => {
+    set({ utility })
+    get().setScreen('utilities')
+  },
   previous: 'library',
   fullscreen: false,
   reduceTransparency: false,
@@ -86,7 +94,12 @@ export const useUi = create<UiState>()((set, get) => ({
   showTvToast: (text) => set({ tvToast: { text, at: performance.now() } }),
   setScreen: (screen) => {
     if (screen !== get().screen) track(`screen.${screen}`)
-    set((s) => (screen === s.screen ? {} : { screen, previous: s.screen, stripHiddenFor: screen === 'player' ? null : s.stripHiddenFor }))
+    set((s) => (screen === s.screen ? {} : {
+      screen,
+      previous: s.screen,
+      utility: screen === 'utilities' ? s.utility : 'matcher',
+      stripHiddenFor: screen === 'player' ? null : s.stripHiddenFor,
+    }))
   },
   setFullscreen: (fullscreen) => set({ fullscreen }),
   toggleFullscreen: async (on) => set({ fullscreen: await invoke('window:fullscreen', on) }),

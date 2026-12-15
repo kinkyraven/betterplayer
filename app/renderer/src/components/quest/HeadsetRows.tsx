@@ -9,10 +9,12 @@ import { VrGogglesIcon } from '@/components/ui/VrGogglesIcon'
 import { invoke } from '@/ipc'
 import { fileTitle } from '@/lib/format'
 import { electron, platform } from '@/node'
+import { useEstimAudio } from '@/state/estimAudio'
 import { FOLLOW_LABELS, useFollow } from '@/state/follow'
 import { useT } from '@/state/i18n'
 import { usePlayer } from '@/state/player'
 import { useQuestConnect } from '@/state/questHeadsets'
+import { useTracking } from '@/state/tracking'
 import { useVr } from '@/state/vr'
 import { followDot, followStatus } from './followStatus'
 import { HeadsetIcon } from './HeadsetIcon'
@@ -20,6 +22,14 @@ import { HeadsetIcon } from './HeadsetIcon'
 export const STEAMVR = 'SteamVR'
 
 export const useSteamvrShown = () => useVr((s) => (s.supported && platform === 'win32') || s.available || s.active || s.starting)
+
+export function useFollowReady() {
+  const scripted = useFollow((s) => s.scriptStatus)
+  const tracking = useTracking((s) => s.source === 'headset')
+  const audio = useEstimAudio((s) => s.current !== null && (s.state.status === 'ready' || s.state.status === 'playing'))
+  if (scripted === null || scripted === 'error') return scripted
+  return scripted === 'selected' || tracking || audio
+}
 
 export function HeadsetRows({ quest, manage = false, onAction }: { quest: QuestHeadset[]; manage?: boolean; onAction?: () => void }) {
   const t = useT()
@@ -30,6 +40,7 @@ export function HeadsetRows({ quest, manage = false, onAction }: { quest: QuestH
   const followHost = useFollow((s) => s.host)
   const followName = useFollow((s) => s.quest?.name)
   const matched = useFollow((s) => s.matched)
+  const ready = useFollowReady()
   const reached = useFollow((s) => s.reached)
   const stopFollowing = useFollow((s) => s.stop)
   const steamvr = useSteamvrShown()
@@ -49,9 +60,9 @@ export function HeadsetRows({ quest, manage = false, onAction }: { quest: QuestH
     <Row
       key="follow"
       icon={followKind === 'quest' ? <HeadsetIcon name={followedQuest?.name ?? followName ?? FOLLOW_LABELS.quest} /> : <VrGogglesIcon />}
-      dot={followDot(follow, matched !== null)}
+      dot={followDot(follow, ready)}
       name={followKind === 'quest' ? (followedQuest?.name ?? followName ?? FOLLOW_LABELS.quest) : FOLLOW_LABELS[followKind]}
-      status={[followStatus(t, follow, matched !== null, reached), follow.path && (matched?.title ?? fileTitle(follow.path))].filter(Boolean).join(' · ')}
+      status={[followStatus(t, follow, ready, reached), follow.path && (matched?.title ?? fileTitle(follow.path))].filter(Boolean).join(' · ')}
     >
       {manage ? (
         <Button onClick={stopFollowing}>{t('settings.headsets.stopFollowing')}</Button>

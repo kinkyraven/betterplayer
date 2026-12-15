@@ -14,7 +14,7 @@ import { useUi } from '@/state/ui'
 import { useVr } from '@/state/vr'
 import { HeadsetIcon } from './HeadsetIcon'
 import { followDot } from './followStatus'
-import { HeadsetRows, STEAMVR, useSteamvrShown } from './HeadsetRows'
+import { HeadsetRows, STEAMVR, useFollowReady, useSteamvrShown } from './HeadsetRows'
 
 export function HeadsetsMenu() {
   const t = useT()
@@ -24,7 +24,7 @@ export function HeadsetsMenu() {
   const followKind = useFollow((s) => s.kind)
   const followHost = useFollow((s) => s.host)
   const followName = useFollow((s) => s.quest?.name)
-  const matched = useFollow((s) => s.matched !== null)
+  const ready = useFollowReady()
   const steamvr = useSteamvrShown()
   const vrActive = useVr((s) => s.active)
   const vrStarting = useVr((s) => s.starting)
@@ -41,7 +41,7 @@ export function HeadsetsMenu() {
   if (vrActive || vrStarting) chip = { icon: <SteamIcon />, label: hmdName || STEAMVR, on: true }
   else if (follow) {
     const name = followKind === 'quest' ? (followedQuest?.name ?? followName ?? FOLLOW_LABELS.quest) : FOLLOW_LABELS[followKind]
-    chip = { icon: followKind === 'quest' ? <HeadsetIcon name={name} /> : <VrGogglesIcon />, label: name, dot: followDot(follow, matched) }
+    chip = { icon: followKind === 'quest' ? <HeadsetIcon name={name} /> : <VrGogglesIcon />, label: name, dot: followDot(follow, ready) }
   } else if (looking) chip = { icon: <HeadsetIcon name={looking.name} />, label: looking.name, dot: 'warn' }
   const label = t('app.titleBar.headsets')
 

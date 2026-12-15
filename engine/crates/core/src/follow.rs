@@ -77,6 +77,7 @@ pub struct FollowState {
     pub address: String,
     pub status: FollowStatus,
     pub path: Option<String>,
+    pub file_id: u32,
     pub playing: bool,
     pub time_ms: f64,
     pub duration_ms: f64,
@@ -135,25 +136,34 @@ impl Frames {
     }
 }
 
+fn whirligig_ms(seconds: &str) -> Option<f64> {
+    let ms = seconds.trim().replace(',', ".").parse::<f64>().ok()? * 1000.0;
+    (ms.is_finite() && ms >= 0.0).then_some(ms)
+}
+
 fn whirligig_line(line: &str) -> Vec<FollowEvent> {
     let line = line.trim_end_matches(['\r', '\n']);
-    if let Some(rest) = line.strip_prefix("duration=") {
-        return match rest.trim().parse::<f64>() {
-            Ok(s) => vec![FollowEvent::Duration(s * 1000.0)],
-            Err(_) => Vec::new(),
+    if let Some(rest) = line.strip_prefix("duration") {
+        return match rest.trim_start().strip_prefix('=').and_then(whirligig_ms) {
+            Some(ms) => vec![FollowEvent::Duration(ms)],
+            None => Vec::new(),
         };
     }
     match line.as_bytes().first() {
         Some(b'C') => {
             let path = line[1..].trim();
+            let path = path
+                .strip_prefix('"')
+                .and_then(|p| p.strip_suffix('"'))
+                .unwrap_or(path);
             vec![FollowEvent::Path(
                 (!path.is_empty()).then(|| path.to_string()),
             )]
         }
         Some(b'S') => vec![FollowEvent::Playing(false)],
-        Some(b'P') => match line[1..].trim().parse::<f64>() {
-            Ok(s) => vec![FollowEvent::Time(s * 1000.0), FollowEvent::Playing(true)],
-            Err(_) => Vec::new(),
+        Some(b'P') => match whirligig_ms(&line[1..]) {
+            Some(ms) => vec![FollowEvent::Time(ms), FollowEvent::Playing(true)],
+            None => Vec::new(),
         },
         _ => Vec::new(),
     }
@@ -161,6 +171,7 @@ fn whirligig_line(line: &str) -> Vec<FollowEvent> {
 
 struct Inner {
     state: Mutex<FollowState>,
+    file_change: Mutex<()>,
     stop: AtomicBool,
     sink: FollowSink,
 }
@@ -171,10 +182,16 @@ impl Inner {
     }
 
     fn emit(&self, e: FollowEvent) {
+        let _change = matches!(e, FollowEvent::Path(_)).then(|| self.file_change.lock().unwrap());
         {
             let mut s = self.state.lock().unwrap();
             match &e {
-                FollowEvent::Path(p) => s.path = p.clone(),
+                FollowEvent::Path(p) => {
+                    s.path = p.clone();
+                    s.file_id = s.file_id.wrapping_add(1);
+                    s.time_ms = 0.0;
+                    s.duration_ms = 0.0;
+                }
                 FollowEvent::Playing(p) => s.playing = *p,
                 FollowEvent::Time(t) => s.time_ms = *t,
                 FollowEvent::Duration(d) => s.duration_ms = *d,
@@ -222,15 +239,28 @@ pub struct Follow {
     thread: Option<JoinHandle<()>>,
 }
 
+#[derive(Clone)]
+pub(crate) struct FollowScan(Arc<Inner>, u32);
+
+impl FollowScan {
+    pub fn install<T>(&self, install: impl FnOnce() -> T) -> Option<T> {
+        let _change = self.0.file_change.lock().unwrap();
+        if self.0.stopping() || self.0.state.lock().unwrap().file_id != self.1 { return None; }
+        Some(install())
+    }
+}
+
 impl Follow {
     pub fn start(kind: FollowKind, host: &str, port: u16, sink: FollowSink) -> Follow {
         let address = format!("{host}:{port}");
         let inner = Arc::new(Inner {
+            file_change: Mutex::new(()),
             state: Mutex::new(FollowState {
                 kind,
                 address: address.clone(),
                 status: FollowStatus::Connecting,
                 path: None,
+                file_id: 0,
                 playing: false,
                 time_ms: 0.0,
                 duration_ms: 0.0,
@@ -257,6 +287,10 @@ impl Follow {
 
     pub fn state(&self) -> FollowState {
         self.inner.state.lock().unwrap().clone()
+    }
+
+    pub(crate) fn scan(&self, file_id: Option<u32>) -> FollowScan {
+        FollowScan(self.inner.clone(), file_id.unwrap_or_else(|| self.inner.state.lock().unwrap().file_id))
     }
 
     pub fn stop(&mut self) {
@@ -459,6 +493,27 @@ mod tests {
     }
 
     #[test]
+    fn whirligig_reports_quoted_paths() {
+        assert_eq!(
+            whirligig_line("C \"D:\\Media\\Test Clip.mp4\"\r\n"),
+            vec![FollowEvent::Path(Some(r"D:\Media\Test Clip.mp4".into()))]
+        );
+        assert_eq!(whirligig_line("C \"\"\n"), vec![FollowEvent::Path(None)]);
+    }
+
+    #[test]
+    fn whirligig_accepts_decimal_comma_seconds() {
+        assert_eq!(
+            whirligig_line("P 12,5\r\n"),
+            vec![FollowEvent::Time(12_500.0), FollowEvent::Playing(true)]
+        );
+        assert_eq!(
+            whirligig_line("duration = 90,5\r\n"),
+            vec![FollowEvent::Duration(90_500.0)]
+        );
+    }
+
+    #[test]
     fn parses_whirligig_lines() {
         assert_eq!(
             whirligig_line("C /movies/a.mp4\r\n"),
@@ -475,6 +530,8 @@ mod tests {
             vec![FollowEvent::Duration(90_500.0)]
         );
         assert!(whirligig_line("P nonsense\n").is_empty());
+        assert!(whirligig_line("P NaN\n").is_empty());
+        assert!(whirligig_line("duration=-1\n").is_empty());
         assert!(whirligig_line("something else\n").is_empty());
     }
 

@@ -21,6 +21,7 @@ struct Device {
     index: u64,
     name: String,
     linear: usize,
+    park_target: bool,
     vibrate: Vec<usize>,
     rotate: usize,
     last: [Option<u16>; 3],
@@ -87,6 +88,15 @@ pub struct Buttplug {
 }
 
 impl Buttplug {
+    pub(crate) fn target_stroke(&mut self) {
+        for d in &mut self.devices { d.park_target = d.linear > 0; }
+    }
+
+    pub(crate) fn stroke_ready(&self, now: Instant) -> Option<bool> {
+        self.devices.iter().filter(|d| d.park_target)
+            .map(|d| d.glide_until.is_some_and(|t| now >= t)).min()
+    }
+
     pub fn stop(&mut self) -> io::Result<()> {
         self.send_msg("StopAllDevices", json!({}))?;
         for device in &mut self.devices {
@@ -238,6 +248,7 @@ impl Buttplug {
         self.log.drain(..).collect()
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn send(
         &mut self,
         values: &[f64; Axis::COUNT],
@@ -246,6 +257,7 @@ impl Buttplug {
         active: &[bool; Axis::COUNT],
         keyframe: Option<Keyframe>,
         vibrate_point: Option<Point>,
+        parked: bool,
     ) -> io::Result<bool> {
         self.since_send_ms += interval_ms as f64;
         let due = self.since_send_ms >= SEND_EVERY_MS;
@@ -270,7 +282,8 @@ impl Buttplug {
         let now = Instant::now();
         for d in &mut self.devices {
             let unit = |v: f64| (v * 1000.0).round() as u16;
-            if let Some((v, duration)) = d.stroke(stroke, keyframe, due, duration, now) {
+            let sampled = stroke.filter(|_| !parked || d.park_target);
+            if let Some((v, duration)) = d.stroke(sampled, keyframe, due, duration, now) {
                 let vectors: Vec<Value> = (0..d.linear)
                     .map(|i| json!({ "Index": i, "Duration": duration, "Position": v }))
                     .collect();
@@ -366,6 +379,7 @@ fn parse_device(v: &Value) -> Option<Device> {
         index,
         name,
         linear: count("LinearCmd"),
+        park_target: false,
         vibrate,
         rotate: count("RotateCmd"),
         last: [None; 3],
@@ -396,6 +410,25 @@ mod tests {
     }
 
     #[test]
+    fn a_new_linear_device_does_not_inherit_a_park_on_the_same_connection() {
+        let (mut link, mut receiver) = pair(linear());
+        link.target_stroke();
+        link.devices.push(Device { index: 1, ..linear() });
+        let send = |link: &mut Buttplug| {
+            link.send(&[1.0; Axis::COUNT], &[AxisClamp::default(); Axis::COUNT], 100,
+                &[false; Axis::COUNT], None, None, true).unwrap();
+        };
+        send(&mut link);
+        let first = received(&mut receiver);
+        assert_eq!(first.as_array().unwrap().len(), 1);
+        assert_eq!(first[0]["LinearCmd"]["DeviceIndex"], 0);
+        assert_eq!(link.devices[1].last[0], None);
+        link.target_stroke();
+        send(&mut link);
+        assert_eq!(received(&mut receiver)[0]["LinearCmd"]["DeviceIndex"], 1);
+    }
+
+    #[test]
     fn stop_cancels_pending_linear_commands_and_resume_resends_a_sample() {
         let mut device = parse_device(&json!({ "DeviceIndex": 1, "DeviceName": "Stroker", "DeviceMessages": { "LinearCmd": [{}] } })).unwrap();
         device.last[0] = Some(500);
@@ -403,12 +436,12 @@ mod tests {
         let (mut link, mut receiver) = pair(device);
         let clamps = [AxisClamp::default(); Axis::COUNT];
         let active = [true; Axis::COUNT];
-        link.send(&[0.5; Axis::COUNT], &clamps, 100, &active, Some(Keyframe { at_ms: 2000.0, pos: 0.9, in_ms: 2000.0 }), None).unwrap();
+        link.send(&[0.5; Axis::COUNT], &clamps, 100, &active, Some(Keyframe { at_ms: 2000.0, pos: 0.9, in_ms: 2000.0 }), None, false).unwrap();
         assert_eq!(received(&mut receiver)[0]["LinearCmd"]["Vectors"][0]["Duration"], 2000);
         link.stop().unwrap();
         assert!(received(&mut receiver)[0].get("StopAllDevices").is_some());
         assert!(link.devices[0].keyframe.is_none());
-        link.send(&[0.5; Axis::COUNT], &clamps, 100, &active, None, None).unwrap();
+        link.send(&[0.5; Axis::COUNT], &clamps, 100, &active, None, None, false).unwrap();
         assert_eq!(received(&mut receiver)[0]["LinearCmd"]["Vectors"][0]["Duration"], 100);
     }
 
@@ -422,30 +455,30 @@ mod tests {
         let scalar = |receiver: &mut WebSocket<TcpStream>| received(receiver)[0]["ScalarCmd"]["Scalars"][0]["Scalar"].as_f64().unwrap();
         link.interval = Interval::Points;
         let point = |at_ms: f64, value: f64| Some(Point { at_ms, value });
-        assert!(link.send(&[0.1; Axis::COUNT], &clamps, 10, &on, None, point(0.0, 0.0)).unwrap());
+        assert!(link.send(&[0.1; Axis::COUNT], &clamps, 10, &on, None, point(0.0, 0.0), false).unwrap());
         assert_eq!(scalar(&mut receiver), 0.0);
-        assert!(!link.send(&[0.1; Axis::COUNT], &clamps, 10, &on, None, point(0.0, 0.0)).unwrap());
-        assert!(link.send(&[0.7; Axis::COUNT], &clamps, 10, &on, None, point(15.0, 1.0)).unwrap());
+        assert!(!link.send(&[0.1; Axis::COUNT], &clamps, 10, &on, None, point(0.0, 0.0), false).unwrap());
+        assert!(link.send(&[0.7; Axis::COUNT], &clamps, 10, &on, None, point(15.0, 1.0), false).unwrap());
         assert_eq!(scalar(&mut receiver), 0.5);
-        assert!(!link.send(&[0.6; Axis::COUNT], &clamps, 10, &on, None, point(15.0, 1.0)).unwrap());
+        assert!(!link.send(&[0.6; Axis::COUNT], &clamps, 10, &on, None, point(15.0, 1.0), false).unwrap());
         link.interval = Interval::Fixed(20);
-        assert!(link.send(&[0.2; Axis::COUNT], &clamps, 10, &on, None, None).unwrap());
+        assert!(link.send(&[0.2; Axis::COUNT], &clamps, 10, &on, None, None, false).unwrap());
         assert_eq!(scalar(&mut receiver), 0.1);
         let mut paused = on;
         paused[Axis::V0.index()] = false;
-        assert!(link.send(&[0.2; Axis::COUNT], &clamps, 10, &paused, None, None).unwrap());
+        assert!(link.send(&[0.2; Axis::COUNT], &clamps, 10, &paused, None, None, false).unwrap());
         assert_eq!(scalar(&mut receiver), 0.0);
-        assert!(link.send(&[0.8; Axis::COUNT], &clamps, 10, &on, None, None).unwrap());
+        assert!(link.send(&[0.8; Axis::COUNT], &clamps, 10, &on, None, None, false).unwrap());
         assert_eq!(scalar(&mut receiver), 0.4);
         clamps[Axis::V0.index()].enabled = false;
-        assert!(link.send(&[0.8; Axis::COUNT], &clamps, 10, &on, None, None).unwrap());
+        assert!(link.send(&[0.8; Axis::COUNT], &clamps, 10, &on, None, None, false).unwrap());
         assert_eq!(scalar(&mut receiver), 0.0);
-        assert!(!link.send(&[0.8; Axis::COUNT], &clamps, 10, &on, None, None).unwrap());
+        assert!(!link.send(&[0.8; Axis::COUNT], &clamps, 10, &on, None, None, false).unwrap());
         clamps[Axis::V0.index()].enabled = true;
-        assert!(link.send(&[0.6; Axis::COUNT], &clamps, 10, &on, None, None).unwrap());
+        assert!(link.send(&[0.6; Axis::COUNT], &clamps, 10, &on, None, None, false).unwrap());
         assert_eq!(scalar(&mut receiver), 0.3);
-        assert!(!link.send(&[0.0008; Axis::COUNT], &clamps, 10, &on, None, None).unwrap());
-        assert!(link.send(&[0.0008; Axis::COUNT], &clamps, 10, &on, None, None).unwrap());
+        assert!(!link.send(&[0.0008; Axis::COUNT], &clamps, 10, &on, None, None, false).unwrap());
+        assert!(link.send(&[0.0008; Axis::COUNT], &clamps, 10, &on, None, None, false).unwrap());
         assert_eq!(scalar(&mut receiver), 0.0);
     }
 
@@ -468,7 +501,7 @@ mod tests {
     }
 
     fn linear() -> Device {
-        Device { index: 0, name: "Handy".into(), linear: 1, vibrate: Vec::new(), rotate: 0, last: [None; 3], glide_until: None, keyframe: None, pacer: Pacer::default() }
+        Device { index: 0, name: "Handy".into(), linear: 1, park_target: false, vibrate: Vec::new(), rotate: 0, last: [None; 3], glide_until: None, keyframe: None, pacer: Pacer::default() }
     }
 
     #[test]

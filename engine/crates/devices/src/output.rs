@@ -106,6 +106,9 @@ pub struct Output {
     pub ramp: Ramp,
     pub session_scale: f64,
     pub sensation_scale: f64,
+    pub stroke_parked: bool,
+    park_target: bool,
+    sent_park: bool,
     pub pain_frame: Option<crate::pain::Frame>,
     pain_previous: Option<[f64; 4]>,
     sensation_muted: bool,
@@ -181,6 +184,9 @@ impl Output {
             ramp: Ramp::default(),
             session_scale: 1.0,
             sensation_scale: 1.0,
+            stroke_parked: false,
+            park_target: false,
+            sent_park: false,
             pain_frame: None,
             pain_previous: None,
             sensation_muted: false,
@@ -237,6 +243,8 @@ impl Output {
     }
 
     fn begin_glide(&mut self) {
+        self.park_target = false;
+        self.sent_park = false;
         self.sent = [None; Axis::COUNT];
         self.volume = Volume::default();
         if self.profile == Profile::Restim {
@@ -406,6 +414,30 @@ impl Output {
         self.received.push_back(l.to_string());
     }
 
+    pub fn target_stroke(&mut self, now: Instant) -> Option<bool> {
+        if let State::Connected(Link::Buttplug(link)) = &mut self.state { link.target_stroke(); }
+        let ready = self.position_ready(now);
+        self.park_target = ready.is_some();
+        ready
+    }
+
+    pub fn stroke_ready(&self, now: Instant) -> Option<bool> {
+        self.park_target.then(|| self.position_ready(now)).flatten()
+    }
+
+    fn position_ready(&self, now: Instant) -> Option<bool> {
+        if self.profile != Profile::Stroker || !self.clamps[Axis::L0.index()].enabled || self.session_scale <= 0.0 {
+            return None;
+        }
+        match &self.state {
+            State::Connected(Link::Lines(_)) => Some(self.glide.is_none_or(|(until, _)| now >= until)),
+            State::Connected(Link::Ossm(link)) => link.stroke_ready(now),
+            State::Connected(Link::Buttplug(link)) => link.stroke_ready(now),
+            State::Connected(Link::Toy(toy)) => toy.stroke_ready(now),
+            _ => None,
+        }
+    }
+
     pub fn send(
         &mut self,
         values: &[f64; Axis::COUNT],
@@ -417,21 +449,30 @@ impl Output {
         let media_ctx = ctx;
         let muted = scale == 0.0;
         let just_muted = self.sensation_scale == 0.0 && !self.sensation_muted;
+        let was_parked = self.sent_park;
+        self.sent_park = self.stroke_parked && self.park_target && !muted;
         self.sensation_muted = self.sensation_scale == 0.0;
         if self.sensation_scale == 1.0 { self.rest = [None; Axis::COUNT]; }
         if just_muted {
-            self.rest = std::array::from_fn(|i| (driven[i] && is_position(Axis::ALL[i])).then(|| self.at[i].unwrap_or(values[i])));
+            self.rest = std::array::from_fn(|i| {
+                let moving = driven[i] || (i == Axis::L0.index() && was_parked);
+                (moving && is_position(Axis::ALL[i])).then(|| self.at[i].unwrap_or(values[i]))
+            });
             let rest: [f64; Axis::COUNT] = std::array::from_fn(|i| self.rest[i].unwrap_or(values[i]));
             let stopped = match &mut self.state {
                 State::Connected(Link::Buttplug(link)) => link.stop(),
                 State::Connected(Link::Toy(link)) => link.stop(),
                 State::Connected(Link::Lines(conn)) if self.profile == Profile::Stroker => {
-                    let mut positions = *driven;
+                    let mut positions = [false; Axis::COUNT];
+                    let mut clamps = session_clamps(self.clamps, self.session_scale, self.session_scale, self.profile);
                     for axis in Axis::ALL {
-                        positions[axis.index()] &= is_position(axis);
-                        if positions[axis.index()] { self.last[axis.index()] = None; }
+                        positions[axis.index()] = self.rest[axis.index()].is_some();
+                        if positions[axis.index()] {
+                            self.last[axis.index()] = None;
+                        } else if is_position(axis) {
+                            clamps[axis.index()].enabled = false;
+                        }
                     }
-                    let clamps = session_clamps(self.clamps, self.session_scale, self.session_scale, self.profile);
                     tcode::encode(self.profile, &rest, &positions, &clamps, &mut self.last, 1, &mut self.line);
                     if self.line.is_empty() { Ok(()) } else { conn.send(&self.line) }
                 }
@@ -448,6 +489,9 @@ impl Output {
         let ctx = if muted { &muted_ctx } else if pain.is_some_and(|p| p.testing) { &pain_ctx } else { ctx };
         let mut ramped = (*values, *driven);
         let mut clamps = session_clamps(self.clamps, self.session_scale, scale, self.profile);
+        if self.stroke_parked && !self.park_target {
+            clamps[Axis::L0.index()].enabled = false;
+        }
         let (values, driven) =
             if self.profile == Profile::Restim && matches!(self.state, State::Connected(_)) {
                 self.ramp.advance(media_ctx.playing, ctx.interval_ms as f64);
@@ -456,7 +500,8 @@ impl Output {
                 let c = self.clamps[i];
                 let volume = if ramped.1[i] { ramped.0[i] } else { 1.0 };
                 let boost_axis = ctx.estim_volume.boost.axis.index();
-                let boost_source = driven[boost_axis].then_some(values[boost_axis]);
+                let manual_stroke = self.stroke_parked && boost_axis == Axis::L0.index();
+                let boost_source = (driven[boost_axis] && !manual_stroke).then_some(values[boost_axis]);
                 let target = ctx.estim_volume.target(volume, c.min, c.max, boost_source) * self.session_scale;
                 let source_active = [Axis::EA, Axis::EB, Axis::EV, Axis::E1, Axis::E2, Axis::E3, Axis::E4]
                     .into_iter().any(|a| driven[a.index()] && self.clamps[a.index()].enabled);
@@ -510,13 +555,13 @@ impl Output {
         };
         if !muted {
             for i in 0..Axis::COUNT {
-                if driven[i] && is_position(Axis::ALL[i]) { self.at[i] = Some(values[i]); }
+                if driven[i] && is_position(Axis::ALL[i]) && clamps[i].enabled { self.at[i] = Some(values[i]); }
             }
         }
         let shaken: [f64; Axis::COUNT];
         let mut shaking = false;
         let values = match self.vibration {
-            Some(v) if self.profile == Profile::Stroker && driven[v.source.index()] && matches!(self.state, State::Connected(Link::Lines(_) | Link::Ossm(_))) => {
+            Some(v) if !self.stroke_parked && self.profile == Profile::Stroker && driven[v.source.index()] && matches!(self.state, State::Connected(Link::Lines(_) | Link::Ossm(_))) => {
                 shaking = true;
                 let offset = v.offset(values[v.source.index()], &mut self.vibration_phase, ctx.interval_ms as f64);
                 let mut out = *values;
@@ -600,7 +645,7 @@ impl Output {
             State::Connected(Link::Buttplug(bp)) => {
                 let mut clamps = clamps;
                 if muted { clamps[Axis::L0.index()].enabled = false; }
-                match bp.send(values, &clamps, ctx.interval_ms, &level_active, stroke_next, points[Axis::V0.index()]) {
+                match bp.send(values, &clamps, ctx.interval_ms, &level_active, stroke_next, points[Axis::V0.index()], self.stroke_parked) {
                     Ok(true) => Ok(()),
                     Ok(false) => return false,
                     Err(e) => Err(e),
@@ -650,7 +695,7 @@ impl Output {
             }
             State::Connected(Link::Toy(toy)) => {
                 let active = std::array::from_fn(|i| driven[i] && level_active[i]);
-                match toy.send_scaled(values, &clamps, ctx.interval_ms, &active, scale, stroke_next, &points) {
+                match toy.send_scaled(values, &clamps, ctx.interval_ms, &active, scale, stroke_next, &points, self.stroke_parked) {
                     Ok(true) => Ok(()),
                     Ok(false) => return false,
                     Err(e) => Err(e),

@@ -1,5 +1,13 @@
 # Release notes
 
+## 1.7.4
+
+- Bind L0 to top and L0 to bottom in Settings > Shortcuts. Each move pauses playback and targets 300 ms within your device limits.
+- Keep the selected script variant when following a headset and clear the previous script when the video changes.
+- Fix Whirligig sync for quoted file paths and timestamps with decimal commas.
+- Fix distorted video after switching upscaling on or off.
+- Open Manage tags from Tagging settings and find vibration controls by searching for stroke speed.
+
 ## 1.7.3
 
 - Remove videos from a playlist

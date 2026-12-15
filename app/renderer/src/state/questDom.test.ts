@@ -26,7 +26,7 @@ vi.mock('./player', async () => ({ usePlayer: (await import('zustand')).create((
 
 const QUEST = '192.168.1.40'
 const url = (id: number) => `http://192.168.1.10:8420/media/${id}`
-const following = (id: number, timeMs: number, playing = true): FollowState => ({ kind: 'quest', address: `${QUEST}:23554`, status: 'connected', path: url(id), playing, timeMs, durationMs: 60_000, rate: 1 })
+const following = (id: number, timeMs: number, playing = true): FollowState => ({ kind: 'quest', fileId: 1, address: `${QUEST}:23554`, status: 'connected', path: url(id), playing, timeMs, durationMs: 60_000, rate: 1 })
 const noWatch: StageWatch = { ranges: () => {}, changed: () => {}, clock: () => {}, ended: () => {} }
 
 describe('questStage', () => {

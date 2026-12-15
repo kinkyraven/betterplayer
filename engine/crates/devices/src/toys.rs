@@ -712,6 +712,13 @@ impl ToyLink {
             .map(|((f, a), input)| (f, a, input.filter(|_| f.is_level())))
     }
 
+    pub(crate) fn stroke_ready(&self, now: Instant) -> Option<bool> {
+        self.axes().enumerate()
+            .filter(|(_, (f, axis, _))| f.kind.is_position() && *axis == Some(Axis::L0))
+            .map(|(i, (f, _, _))| f.kind == FeatureKind::Position || self.glide_until[i].is_some_and(|t| now >= t))
+            .min()
+    }
+
     fn track_speed(&mut self, values: &[f64; Axis::COUNT], interval_ms: u32) {
         let dt = interval_ms.max(1) as f64;
         let alpha = dt / (SPEED_TAU_MS + dt);
@@ -740,7 +747,7 @@ impl ToyLink {
         interval_ms: u32,
         active: &[bool; Axis::COUNT],
     ) -> io::Result<bool> {
-        self.send_scaled(values, clamps, interval_ms, active, 1.0, None, &[None; Axis::COUNT])
+        self.send_scaled(values, clamps, interval_ms, active, 1.0, None, &[None; Axis::COUNT], false)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -753,10 +760,11 @@ impl ToyLink {
         scale: f64,
         keyframe: Option<Keyframe>,
         points: &[Option<Point>; Axis::COUNT],
+        parked: bool,
     ) -> io::Result<bool> {
         self.track_speed(values, interval_ms);
         for i in 0..Axis::COUNT {
-            if !active[i] {
+            if !active[i] || (parked && i == Axis::L0.index()) {
                 self.speed[i] = 0.0;
                 self.prev[i] = None;
             }
@@ -764,7 +772,7 @@ impl ToyLink {
         for i in 0..self.info.features.len() {
             let f = &self.info.features[i];
             self.inputs[i] = self.axes[i]
-                .filter(|a| clamps[a.index()].enabled && active[a.index()])
+                .filter(|a| clamps[a.index()].enabled && active[a.index()] && !(parked && *a == Axis::L0))
                 .map(|a| self.raw(f, a, values));
         }
         self.since_send_ms += interval_ms as f64;
@@ -837,7 +845,8 @@ impl ToyLink {
                             (c.min + raw * (c.max - c.min)).clamp(0.0, 1.0)
                         });
                     }
-                    if (finishing_test && testable) || !active[a.index()] {
+                    let enabled = if parked && a == Axis::L0 { f.kind.is_position() } else { active[a.index()] };
+                    if (finishing_test && testable) || !enabled {
                         return None;
                     }
                     let raw = self.raw(f, a, values);
@@ -1005,11 +1014,11 @@ pub(crate) mod tests {
         let clamps = [AxisClamp::default(); Axis::COUNT];
         let active = [true; Axis::COUNT];
         let move_to = Keyframe { at_ms: 2000.0, pos: 0.9, in_ms: 2000.0 };
-        link.send_scaled(&[0.5; Axis::COUNT], &clamps, 100, &active, 1.0, Some(move_to), &NO_POINTS).unwrap();
+        link.send_scaled(&[0.5; Axis::COUNT], &clamps, 100, &active, 1.0, Some(move_to), &NO_POINTS, false).unwrap();
         assert_eq!(output_value(&mut rx).1, 0.9);
         link.stop().unwrap();
         assert!(matches!(rx.try_recv(), Ok(DevCmd::Stop)));
-        link.send_scaled(&[0.6; Axis::COUNT], &clamps, 100, &active, 0.5, None, &NO_POINTS).unwrap();
+        link.send_scaled(&[0.6; Axis::COUNT], &clamps, 100, &active, 0.5, None, &NO_POINTS, false).unwrap();
         let DevCmd::Output(_, ClientDeviceOutputCommand::HwPositionWithDuration(_, duration)) = rx.try_recv().unwrap() else { panic!("expected timed position") };
         assert_eq!(duration, 100, "the sensation ramp must not be extended by a connect glide");
     }
@@ -1231,6 +1240,19 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn parking_moves_only_the_position_feature_of_a_shared_stroke() {
+        let (mut link, mut rx) = fixture(&[FeatureKind::Vibrate, FeatureKind::Position]);
+        link.set_axes(&HashMap::from([(0, Some(Axis::L0)), (1, Some(Axis::L0))]));
+        let mut clamps = [AxisClamp::default(); Axis::COUNT];
+        clamps[Axis::L0.index()] = AxisClamp { enabled: true, min: 0.2, max: 0.8 };
+        for (v, expected) in [(0.0, 0.2), (1.0, 0.8)] {
+            link.send_scaled(&[v; Axis::COUNT], &clamps, 100, &[false; Axis::COUNT], 1.0, None, &NO_POINTS, true).unwrap();
+            assert_eq!(output_value(&mut rx), (1, expected));
+            assert!(rx.try_recv().is_err());
+        }
+    }
+
+    #[test]
     fn a_level_feature_takes_its_map_and_a_position_keeps_the_axis_range() {
         let (mut link, mut rx) = fixture(&[FeatureKind::Vibrate, FeatureKind::Position]);
         link.set_axes(&HashMap::from([(0, Some(Axis::V0)), (1, Some(Axis::L0))]));
@@ -1288,23 +1310,23 @@ pub(crate) mod tests {
         link.set_axes(&HashMap::from([(0, Some(Axis::L0)), (1, Some(Axis::V0))]));
         let clamps = [AxisClamp::default(); Axis::COUNT];
         let on = [true; Axis::COUNT];
-        link.send_scaled(&[0.5; Axis::COUNT], &clamps, 100, &on, 1.0, Some(Keyframe { at_ms: 1000.0, pos: 0.9, in_ms: 300.0 }), &NO_POINTS).unwrap();
+        link.send_scaled(&[0.5; Axis::COUNT], &clamps, 100, &on, 1.0, Some(Keyframe { at_ms: 1000.0, pos: 0.9, in_ms: 300.0 }), &NO_POINTS, false).unwrap();
         assert!(matches!(rx.try_recv(), Ok(DevCmd::Output(0, ClientDeviceOutputCommand::HwPositionWithDuration(_, CONNECT_GLIDE_MS)))));
         assert_eq!(output_value(&mut rx), (1, 0.5));
         link.glide_until[0] = Some(Instant::now() - Duration::from_millis(1));
         let k = Keyframe { at_ms: 1000.0, pos: 0.9, in_ms: 300.0 };
-        assert!(link.send_scaled(&[0.6; Axis::COUNT], &clamps, 10, &on, 1.0, Some(k), &NO_POINTS).unwrap());
+        assert!(link.send_scaled(&[0.6; Axis::COUNT], &clamps, 10, &on, 1.0, Some(k), &NO_POINTS, false).unwrap());
         assert!(matches!(rx.try_recv(), Ok(DevCmd::Output(0, ClientDeviceOutputCommand::HwPositionWithDuration(ClientDeviceCommandValue::Percent(p), 300))) if (p - 0.9).abs() < 1e-9));
         assert!(rx.try_recv().is_err());
-        assert!(!link.send_scaled(&[0.6; Axis::COUNT], &clamps, 10, &on, 1.0, Some(Keyframe { in_ms: 290.0, ..k }), &NO_POINTS).unwrap());
+        assert!(!link.send_scaled(&[0.6; Axis::COUNT], &clamps, 10, &on, 1.0, Some(Keyframe { in_ms: 290.0, ..k }), &NO_POINTS, false).unwrap());
         for _ in 0..8 {
-            link.send_scaled(&[0.6; Axis::COUNT], &clamps, 10, &on, 1.0, Some(k), &NO_POINTS).unwrap();
+            link.send_scaled(&[0.6; Axis::COUNT], &clamps, 10, &on, 1.0, Some(k), &NO_POINTS, false).unwrap();
         }
         assert_eq!(output_value(&mut rx), (1, 0.6));
         assert!(rx.try_recv().is_err());
-        assert!(link.send_scaled(&[0.7; Axis::COUNT], &clamps, 10, &on, 1.0, Some(Keyframe { at_ms: 1300.0, pos: 0.1, in_ms: 250.0 }), &NO_POINTS).unwrap());
+        assert!(link.send_scaled(&[0.7; Axis::COUNT], &clamps, 10, &on, 1.0, Some(Keyframe { at_ms: 1300.0, pos: 0.1, in_ms: 250.0 }), &NO_POINTS, false).unwrap());
         assert!(matches!(rx.try_recv(), Ok(DevCmd::Output(0, ClientDeviceOutputCommand::HwPositionWithDuration(ClientDeviceCommandValue::Percent(p), 250))) if (p - 0.1).abs() < 1e-9));
-        assert!(link.send_scaled(&[0.7; Axis::COUNT], &clamps, 100, &on, 1.0, None, &NO_POINTS).unwrap());
+        assert!(link.send_scaled(&[0.7; Axis::COUNT], &clamps, 100, &on, 1.0, None, &NO_POINTS, false).unwrap());
         assert!(matches!(rx.try_recv(), Ok(DevCmd::Output(0, ClientDeviceOutputCommand::HwPositionWithDuration(ClientDeviceCommandValue::Percent(p), d))) if (p - 0.7).abs() < 1e-9 && d >= 100));
     }
 
@@ -1346,7 +1368,7 @@ pub(crate) mod tests {
         let tick = |link: &mut ToyLink, v: f64, clamps: &[AxisClamp; Axis::COUNT], point: Option<Point>| {
             let mut points = NO_POINTS;
             points[Axis::V0.index()] = point;
-            link.send_scaled(&[v; Axis::COUNT], clamps, 10, &[true; Axis::COUNT], 1.0, None, &points).unwrap()
+            link.send_scaled(&[v; Axis::COUNT], clamps, 10, &[true; Axis::COUNT], 1.0, None, &points, false).unwrap()
         };
         assert!(tick(&mut link, 0.2, &clamps, None));
         assert_eq!(output_value(&mut rx).1, 0.1);

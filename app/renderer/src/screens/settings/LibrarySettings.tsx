@@ -1,3 +1,4 @@
+import { Lock } from 'lucide-react'
 import { useEffect, useState } from 'react'
 import { normaliseSource } from '@shared/peer'
 import { TAGGER_MODEL } from '@shared/tagging'
@@ -6,10 +7,12 @@ import { Field } from '@/components/ui/Field'
 import { Switch } from '@/components/ui/Switch'
 import { invoke } from '@/ipc'
 import { cx } from '@/lib/cx'
+import { isFree, useAccount } from '@/state/account'
 import { useT } from '@/state/i18n'
 import { useLibrary } from '@/state/library'
 import { useRemote } from '@/state/remote'
 import { useSettings } from '@/state/settings'
+import { useUi } from '@/state/ui'
 import { SettingsAdvanced } from './SettingsSection'
 import { ModelDownloads } from './ModelDownloads'
 
@@ -17,6 +20,7 @@ const TAGGER = [TAGGER_MODEL]
 
 export function LibrarySettings() {
   const t = useT()
+  const free = useAccount(isFree)
   const autoTag = useSettings((s) => s.settings?.library.autoTag) ?? true
   const tagServers = useSettings((s) => s.settings?.library.tagServers) ?? false
   const update = useSettings((s) => s.update)
@@ -48,6 +52,12 @@ export function LibrarySettings() {
         <div data-setting="tagger-download" tabIndex={-1} aria-label={t('settings.tagging.taggerDownload')}>
           <ModelDownloads models={TAGGER} />
         </div>
+      </div>
+      <div>
+        <Button onClick={() => useUi.getState().openUtility('tags')}>
+          {free && <Lock aria-label={t('common.supporterOnly')} />}
+          {t('settings.tagging.manage')}
+        </Button>
       </div>
       <SettingsAdvanced page="tagging">
         <div className="panel">

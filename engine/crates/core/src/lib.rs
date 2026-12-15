@@ -476,6 +476,7 @@ struct Mixed {
 
 struct History {
     frames: VecDeque<Mixed>,
+    valid_from: Instant,
     expected_ms: f64,
     lead: f64,
 }
@@ -610,7 +611,7 @@ impl Engine {
             mixer: Mutex::new(ScriptMixer::new()),
             outputs: Mutex::new(Vec::new()),
             output_script_modes: Mutex::new(Vec::new()),
-            history: Mutex::new(History { frames: VecDeque::new(), expected_ms: 0.0, lead: 0.0 }),
+            history: Mutex::new(History { frames: VecDeque::new(), valid_from: Instant::now(), expected_ms: 0.0, lead: 0.0 }),
             scripts: Mutex::new(Vec::new()),
             multi_scripts: Mutex::new(Vec::new()),
             generated: Mutex::new(Vec::new()),
@@ -779,7 +780,14 @@ impl Engine {
         ScriptLoader {
             shared: self.shared.clone(),
             media: self.player.media_loader(),
+            follow_scan: None,
         }
+    }
+
+    pub fn script_loader(&self, file_id: Option<u32>) -> ScriptLoader {
+        let mut loader = self.loader();
+        loader.follow_scan = self.follow.lock().unwrap().as_ref().map(|f| f.scan(file_id));
+        loader
     }
 
     pub fn select_variant(&self, axis: Axis, variant: Option<String>) -> Vec<ScriptInfo> {
@@ -796,24 +804,22 @@ impl Engine {
     pub fn unload(&self) -> Result<(), String> {
         self.clear_estim_audio();
         self.player.stop()?;
-        self.shared.loaded.store(false, Ordering::Relaxed);
+        self.shared.mixer.lock().unwrap().park_stroke(None);
         *self.shared.media_path.lock().unwrap() = None;
         *self.shared.follow_file.lock().unwrap() = None;
         self.shared.beat.lock().unwrap().clear();
         self.shared.beat_live_installed.store(false, Ordering::Relaxed);
         *self.shared.lookahead.lock().unwrap() = None;
-        self.shared.pool.lock().unwrap().clear();
-        self.shared.multi_scripts.lock().unwrap().clear();
-        self.shared.generated.lock().unwrap().clear();
-        self.shared.draft.lock().unwrap().clear();
         if let Ok(mut a) = self.shared.analyser.try_lock() {
             *a = None;
         }
-        self.shared.set_scripts(Vec::new());
-        let mut clock = self.shared.clock.lock().unwrap();
-        clock.report(0.0);
-        clock.duration_ms = 0.0;
-        clock.snap();
+        self.shared.clear_scripts();
+        if !self.shared.following.load(Ordering::Relaxed) {
+            let mut clock = self.shared.clock.lock().unwrap();
+            clock.report(0.0);
+            clock.duration_ms = 0.0;
+            clock.snap();
+        }
         Ok(())
     }
 
@@ -825,11 +831,8 @@ impl Engine {
         self.clear_estim_audio();
         self.player.pause()?;
         self.shared.following.store(true, Ordering::Relaxed);
-        {
-            let mut clock = self.shared.clock.lock().unwrap();
-            clock.set_paused(true);
-            clock.set_idle(true);
-        }
+        self.shared.mixer.lock().unwrap().park_stroke(None);
+        *self.shared.clock.lock().unwrap() = Clock::new();
         self.shared.mixer.lock().unwrap().resync();
         let sink: FollowSink = {
             let shared = self.shared.clone();
@@ -870,13 +873,15 @@ impl Engine {
         if !self.shared.following.swap(false, Ordering::Relaxed) {
             return;
         }
-        let (time_ms, duration_ms, paused) = (
+        let (time_ms, duration_ms, paused, rate) = (
             self.player.time_pos() * 1000.0,
             self.player.duration() * 1000.0,
             self.player.paused(),
+            self.player.rate(),
         );
         {
             let mut clock = self.shared.clock.lock().unwrap();
+            clock.set_speed(rate);
             clock.report(time_ms);
             clock.duration_ms = duration_ms;
             clock.set_paused(paused);
@@ -902,6 +907,7 @@ impl Engine {
         let mut sensation = self.shared.sensation.lock().unwrap();
         if sensation.is_halted() && !user_initiated { return Ok(()); }
         self.player.play()?;
+        self.shared.mixer.lock().unwrap().park_stroke(None);
         if user_initiated { sensation.resume_from_halt(Instant::now()); }
         Ok(())
     }
@@ -956,9 +962,29 @@ impl Engine {
         self.shared.mixer.lock().unwrap().set_live(axis, value);
     }
 
+    pub fn park_stroke(&self, top: bool) -> bool {
+        if self.shared.following.load(Ordering::Relaxed)
+            || self.shared.browser_tracking.load(Ordering::Relaxed)
+            || self.shared.remote_driving.load(Ordering::Relaxed)
+        {
+            return false;
+        }
+        let sensation = self.shared.sensation.lock().unwrap();
+        if sensation.level(Instant::now()) < 1.0 { return false; }
+        let mut mixer = self.shared.mixer.lock().unwrap();
+        if !mixer.settings(Axis::L0).enabled || mixer.is_live(Axis::L0) { return false; }
+        let now = Instant::now();
+        let mut outputs = self.shared.outputs.lock().unwrap();
+        let Some(ready) = outputs.iter_mut().filter_map(|o| o.target_stroke(now)).min() else { return false; };
+        mixer.park_stroke(Some(top));
+        mixer.wait_for_glide(!ready);
+        true
+    }
+
     pub fn track_start(&self, options: TrackOptions, axes: TrackAxes, lookahead: bool) {
         self.track_stop();
         self.shared.browser_tracking.store(!lookahead, Ordering::Relaxed);
+        if !lookahead { self.shared.mixer.lock().unwrap().park_stroke(None); }
         self.shared.lookahead_allowed.store(lookahead, Ordering::Relaxed);
         self.shared.beat_live_installed.store(false, Ordering::Relaxed);
         *self.shared.browser_clock.lock().unwrap() = Clock::new();
@@ -1832,7 +1858,9 @@ impl Engine {
     }
 
     pub fn stop_sensation(&self, seconds: f64) -> bool {
-        self.shared.sensation.lock().unwrap().stop(seconds, Instant::now())
+        let stopped = self.shared.sensation.lock().unwrap().stop(seconds, Instant::now());
+        if stopped { self.shared.mixer.lock().unwrap().park_stroke(None); }
+        stopped
     }
 
     pub fn start_sensation(&self) {
@@ -1849,10 +1877,12 @@ impl Engine {
 
     pub fn hold_sensation(&self, held: bool) {
         self.shared.sensation.lock().unwrap().hold(held, Instant::now());
+        if held { self.shared.mixer.lock().unwrap().park_stroke(None); }
     }
 
     pub fn halt_sensation(&self) {
         self.shared.sensation.lock().unwrap().halt();
+        self.shared.mixer.lock().unwrap().park_stroke(None);
         self.shared.pain.lock().unwrap().stop();
         let _ = self.player.pause();
     }
@@ -2173,6 +2203,7 @@ impl Drop for Engine {
 pub struct ScriptLoader {
     shared: Arc<Shared>,
     media: bp_player::MediaLoader,
+    follow_scan: Option<follow::FollowScan>,
 }
 
 impl ScriptLoader {
@@ -2220,6 +2251,7 @@ impl ScriptLoader {
     fn load_media_range(&self, path: &str, start_seconds: Option<f64>, remote: Option<&str>, end_seconds: Option<f64>) -> Result<(), String> {
         *self.shared.load_error.lock().unwrap() = None;
         self.media.load_range(path, start_seconds, remote, end_seconds)?;
+        self.shared.mixer.lock().unwrap().park_stroke(None);
         *self.shared.media_path.lock().unwrap() = Some(path.to_string());
         self.shared.beat.lock().unwrap().clear();
         self.shared.beat_live_installed.store(false, Ordering::Relaxed);
@@ -2227,6 +2259,14 @@ impl ScriptLoader {
         self.shared
             .preset_clock(start_seconds.unwrap_or(0.0) * 1000.0);
         Ok(())
+    }
+
+    pub fn apply_current(&self, path: &Path, pool: Vec<PoolEntry>, variants: &[(Axis, String)]) -> Option<MediaInfo> {
+        let install = || self.apply(path, pool, variants);
+        match &self.follow_scan {
+            Some(scan) => scan.install(install),
+            None => Some(install()),
+        }
     }
 
     pub fn apply(
@@ -2537,7 +2577,9 @@ impl Shared {
             PlayerEvent::Duration(d) => clock.duration_ms = d * 1000.0,
             PlayerEvent::Pause(p) => {
                 clock.set_paused(p);
-                self.mixer.lock().unwrap().resync();
+                let mut mixer = self.mixer.lock().unwrap();
+                if !p { mixer.park_stroke(None); }
+                mixer.resync();
             }
             PlayerEvent::PlaybackEnded(ended) => self.playback_ended.store(ended, Ordering::Relaxed),
             PlayerEvent::Idle(i) => clock.set_idle(i),
@@ -2576,8 +2618,8 @@ impl Shared {
                 self.mixer.lock().unwrap().resync();
             }
             FollowEvent::Path(_) => {
-                self.clock.lock().unwrap().snap();
-                self.mixer.lock().unwrap().resync();
+                self.clear_scripts();
+                self.clock.lock().unwrap().change_file();
             }
             FollowEvent::Status(_) => {}
         }
@@ -2785,6 +2827,18 @@ impl Shared {
             &self.scripts.lock().unwrap(),
             &self.generated.lock().unwrap(),
         )
+    }
+
+    fn clear_scripts(&self) {
+        self.loaded.store(false, Ordering::Relaxed);
+        self.pool.lock().unwrap().clear();
+        self.multi_scripts.lock().unwrap().clear();
+        self.generated.lock().unwrap().clear();
+        self.draft.lock().unwrap().clear();
+        self.set_scripts(Vec::new());
+        let mut history = self.history.lock().unwrap();
+        history.frames.clear();
+        history.valid_from = Instant::now();
     }
 
     fn set_scripts(&self, scripts: Vec<(Axis, Arc<Script>)>) {
@@ -3000,7 +3054,7 @@ impl Shared {
         } else {
             Vec::new()
         };
-        let (frame, driven, multi_frame, multi_driven, flags, keyframes) = {
+        let (frame, driven, multi_frame, multi_driven, flags, keyframes, stroke_parked) = {
             let mut mixer = self.mixer.lock().unwrap();
             for axis in Axis::ALL {
                 mixer.set_script_effect(axis, effects[axis.index()]);
@@ -3029,6 +3083,7 @@ impl Shared {
                 .remote_driving
                 .swap(remote.is_some(), Ordering::Relaxed);
             if remote_owned || (stroke_source.is_none() && (remote.is_some() || was_remote)) {
+                if remote.is_some() { mixer.park_stroke(None); }
                 let value = match stroke_row {
                     Some(r) if r.source == TrackSource::Faptap => remote.map(|v| r.map(v)),
                     _ => remote,
@@ -3072,7 +3127,7 @@ impl Shared {
                     (*d, keys)
                 })
                 .collect();
-            (frame, *mixer.driven(), multi_frame, *mixer.for_output(true).driven(), flags, keyframes)
+            (frame, *mixer.driven(), multi_frame, *mixer.for_output(true).driven(), flags, keyframes, mixer.stroke_parked())
         };
         let driven = if self.params_enabled.load(Ordering::Relaxed) {
             driven
@@ -3092,7 +3147,7 @@ impl Shared {
             media_ms: video_ms,
             stroke_next: None,
             points: [None; Axis::COUNT],
-            playing,
+            playing: playing && !stroke_parked,
             estim_manual: [Axis::EA, Axis::EB, Axis::EV, Axis::E1, Axis::E2, Axis::E3, Axis::E4]
                 .into_iter().any(|a| flags[a.index()] & FLAG_LIVE != 0 && driven[a.index()]),
             stop_on_pause: self.stop_on_pause.load(Ordering::Relaxed),
@@ -3103,16 +3158,19 @@ impl Shared {
         let sensation_scale = self.sensation.lock().unwrap().scale(t.fired);
         let pain_frame = self.pain.lock().unwrap().sample(t.fired);
         let script_modes = self.output_script_modes.lock().unwrap().clone();
-        let (connected, wrote, shown) = {
+        let (connected, wrote, shown, stroke_ready) = {
             let mut outputs = self.outputs.lock().unwrap();
             let (mut connected, mut wrote) = (false, false);
             let mut h = self.history.lock().unwrap();
-            if (video_ms - h.expected_ms).abs() > JUMP_MS || h.lead != lead {
+            if t.fired < h.valid_from { return Pace::Precise; }
+            if stroke_parked || (video_ms - h.expected_ms).abs() > JUMP_MS || h.lead != lead {
                 h.frames.clear();
             }
             h.expected_ms = video_ms + if playing { t.dt_ms * rate } else { 0.0 };
             h.lead = lead;
-            h.frames.push_back(Mixed { at: t.fired, frame, driven, multi_frame, multi_driven });
+            if !stroke_parked {
+                h.frames.push_back(Mixed { at: t.fired, frame, driven, multi_frame, multi_driven });
+            }
             let keep = Duration::from_secs_f64((latest - earliest) / 1000.0 + 0.05);
             while h.frames.front().is_some_and(|m| t.fired.duration_since(m.at) > keep) {
                 h.frames.pop_front();
@@ -3124,6 +3182,7 @@ impl Shared {
             };
             for o in outputs.iter_mut() {
                 o.sensation_scale = sensation_scale;
+                o.stroke_parked = stroke_parked;
                 o.pain_frame = pain_frame;
                 o.poll();
                 connected |= o.connected();
@@ -3145,8 +3204,16 @@ impl Shared {
                 };
             }
             let shown = back(lead).map_or(frame, |m| m.frame);
-            (connected, wrote, shown)
+            let ready = stroke_parked.then(|| outputs.iter().filter_map(|o| o.stroke_ready(t.fired)).min());
+            (connected, wrote, shown, ready)
         };
+        if let Some(ready) = stroke_ready {
+            let mut mixer = self.mixer.lock().unwrap();
+            match ready {
+                Some(ready) => mixer.wait_for_glide(!ready),
+                None => mixer.park_stroke(None),
+            }
+        }
         {
             let mut p = self.published.lock().unwrap();
             p.values = shown;

@@ -629,6 +629,7 @@ pub struct FollowState {
     pub status: String,
     pub error: Option<String>,
     pub path: Option<String>,
+    pub file_id: u32,
     pub playing: bool,
     pub time_ms: f64,
     pub duration_ms: f64,
@@ -1205,11 +1206,6 @@ impl Engine {
     ) -> Result<AsyncTask<LoadScripts>> {
         let variants = variant_pairs(variants)?;
         self.inner.clear_estim_audio();
-        let cancelled = Arc::new(AtomicBool::new(false));
-        if let Some(signal) = &signal {
-            let cancelled = Arc::clone(&cancelled);
-            signal.on_abort(move || cancelled.store(true, Ordering::Relaxed));
-        }
         Ok(AsyncTask::with_optional_signal(
             LoadScripts {
                 loader: self.inner.loader(),
@@ -1220,7 +1216,7 @@ impl Engine {
                 scripts_path,
                 script_folders: script_folders.unwrap_or_default(),
                 headers,
-                cancelled,
+                cancelled: load_cancellation(signal.as_ref()),
             },
             signal,
         ))
@@ -1261,18 +1257,30 @@ impl Engine {
         path: String,
         variants: Option<HashMap<String, String>>,
         script_folders: Option<Vec<String>>,
+        #[napi(ts_arg_type = "AbortSignal")] signal: Option<Object<'_>>,
+        file_id: Option<u32>,
     ) -> Result<AsyncTask<LoadScripts>> {
-        Ok(AsyncTask::new(LoadScripts {
-            loader: self.inner.loader(),
-            path,
-            start_seconds: None,
-            end_seconds: None,
-            variants: variant_pairs(variants)?,
-            scripts_path: None,
-            script_folders: script_folders.unwrap_or_default(),
-            headers: None,
-            cancelled: Arc::new(AtomicBool::new(false)),
-        }))
+        let aborted = match &signal {
+            Some(signal) => signal.get::<bool>("aborted")?.unwrap_or(false),
+            None => false,
+        };
+        let signal = signal.map(|s| AbortSignal::from_unknown(s.to_unknown())).transpose()?;
+        let cancelled = load_cancellation(signal.as_ref());
+        if aborted { cancelled.store(true, Ordering::Relaxed); }
+        Ok(AsyncTask::with_optional_signal(
+            LoadScripts {
+                loader: self.inner.script_loader(file_id),
+                path,
+                start_seconds: None,
+                end_seconds: None,
+                variants: variant_pairs(variants)?,
+                scripts_path: None,
+                script_folders: script_folders.unwrap_or_default(),
+                headers: None,
+                cancelled,
+            },
+            signal,
+        ))
     }
 
     #[napi]
@@ -1343,6 +1351,7 @@ impl Engine {
                 status: status.to_string(),
                 error,
                 path: s.path,
+                file_id: s.file_id,
                 playing: s.playing,
                 time_ms: s.time_ms,
                 duration_ms: s.duration_ms,
@@ -1501,6 +1510,11 @@ impl Engine {
     pub fn set_live(&self, axis_id: String, value: Option<f64>) -> Result<()> {
         self.inner.set_live(axis(&axis_id)?, value);
         Ok(())
+    }
+
+    #[napi]
+    pub fn park_stroke(&self, top: bool) -> bool {
+        self.inner.park_stroke(top)
     }
 
     #[napi]
@@ -3465,6 +3479,15 @@ fn default_hwdec() -> &'static str {
     }
 }
 
+fn load_cancellation(signal: Option<&AbortSignal>) -> Arc<AtomicBool> {
+    let cancelled = Arc::new(AtomicBool::new(false));
+    if let Some(signal) = signal {
+        let cancelled = Arc::clone(&cancelled);
+        signal.on_abort(move || cancelled.store(true, Ordering::Relaxed));
+    }
+    cancelled
+}
+
 pub struct LoadScripts {
     loader: bp_core::ScriptLoader,
     path: String,
@@ -3482,6 +3505,9 @@ impl Task for LoadScripts {
     type JsValue = MediaInfo;
 
     fn compute(&mut self) -> Result<Self::Output> {
+        if self.cancelled.load(Ordering::Relaxed) {
+            return Err(Error::new(Status::Cancelled, "Media load cancelled"));
+        }
         Ok(self
             .loader
             .pool_for(&self.path, self.scripts_path.as_deref(), &self.script_folders))
@@ -3505,7 +3531,8 @@ impl Task for LoadScripts {
                 .map_err(err)?,
             None => self
                 .loader
-                .apply(std::path::Path::new(&self.path), pool, &self.variants),
+                .apply_current(std::path::Path::new(&self.path), pool, &self.variants)
+                .ok_or_else(|| Error::new(Status::Cancelled, "Headset changed file"))?,
         };
         Ok(MediaInfo {
             path: m.path.to_string_lossy().into_owned(),

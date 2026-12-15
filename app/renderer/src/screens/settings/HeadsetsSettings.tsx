@@ -15,6 +15,7 @@ import { electron } from '@/node'
 import { FOLLOW_KINDS, FOLLOW_LABELS, useFollow } from '@/state/follow'
 import { useT } from '@/state/i18n'
 import { useQuestConnect, useQuestHeadsets } from '@/state/questHeadsets'
+import { settingTarget } from './navigation'
 
 type PlayerKind = (typeof FOLLOW_KINDS)[number]
 
@@ -199,7 +200,7 @@ function AddHeadset({ following, onPick }: { following: boolean; onPick: (kind: 
   return (
     <DropdownMenu.Root>
       <DropdownMenu.Trigger asChild>
-        <Button className="hs-add">
+        <Button className="hs-add" data-setting={following ? undefined : settingTarget(t('settings.headsets.otherPlayers'))}>
           <Plus />
           {t('settings.headsets.add')}
         </Button>

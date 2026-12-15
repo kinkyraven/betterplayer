@@ -55,6 +55,16 @@ impl ScriptMixer {
         self.multi.set_live(axis, value);
     }
 
+    pub fn park_stroke(&mut self, top: Option<bool>) {
+        self.single.park_stroke(top);
+        self.multi.park_stroke(top);
+    }
+
+    pub fn wait_for_glide(&mut self, waiting: bool) {
+        self.single.wait_for_glide(waiting);
+        self.multi.wait_for_glide(waiting);
+    }
+
     pub fn set_external(&mut self, axis: Axis, value: Option<f64>) {
         self.single.set_external(axis, value);
         self.multi.set_external(axis, value);

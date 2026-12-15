@@ -6,6 +6,7 @@ import { Button } from '@/components/ui/Button'
 import { ACTIONS, ACTION_IDS, EDITOR_PREFIX, bindingLabel, bindingsFor, captureNext, type ActionId, type Where } from '@/input/actions'
 import { useT } from '@/state/i18n'
 import { useSettings } from '@/state/settings'
+import { settingTarget } from './navigation'
 
 const GROUPS: ReadonlyArray<{ where: Where; title: MessageKey }> = [
   { where: 'player', title: 'settings.shortcuts.player' },
@@ -62,7 +63,7 @@ export function ShortcutsSettings() {
                     {capturing === id ? (
                       <span className="key waiting">{t('settings.shortcuts.pressKey')}</span>
                     ) : (
-                      <Button icon aria-label={t('settings.shortcuts.addFor', { action: t(ACTIONS[id].label) })} title={t('settings.shortcuts.add')} onClick={() => setCapturing(id)}>
+                      <Button icon data-setting={settingTarget(t(ACTIONS[id].label))} aria-label={t('settings.shortcuts.addFor', { action: t(ACTIONS[id].label) })} title={t('settings.shortcuts.add')} onClick={() => setCapturing(id)}>
                         <Plus />
                       </Button>
                     )}

@@ -1,6 +1,6 @@
 {
   "name": "bp-app",
-  "version": "1.7.3",
+  "version": "1.7.4",
   "private": true,
   "description": "Better Player desktop app",
   "main": "./out/main/index.js",

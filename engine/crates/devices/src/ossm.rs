@@ -117,6 +117,10 @@ impl OssmLink {
         Ok(())
     }
 
+    pub(crate) fn stroke_ready(&self, now: Instant) -> Option<bool> {
+        self.status.streaming().then_some(!self.glide && self.hold_until.is_none_or(|t| now >= t))
+    }
+
     pub fn send(&mut self, stroke: f64, keyframe: Option<Keyframe>) -> io::Result<bool> {
         if !self.status.streaming() {
             return Ok(false);

@@ -8,6 +8,7 @@ pub struct Clock {
     speed: f64,
     internal_ms: f64,
     last_now: Instant,
+    first_report: bool,
     pub duration_ms: f64,
 }
 
@@ -22,6 +23,7 @@ impl Clock {
             speed: 1.0,
             internal_ms: 0.0,
             last_now: now,
+            first_report: false,
             duration_ms: 0.0,
         }
     }
@@ -29,6 +31,17 @@ impl Clock {
     pub fn report(&mut self, ms: f64) {
         self.reported_ms = ms;
         self.reported_at = Instant::now();
+        if self.first_report {
+            self.first_report = false;
+            self.snap();
+        }
+    }
+
+    pub fn change_file(&mut self) {
+        self.report(0.0);
+        self.snap();
+        self.duration_ms = 0.0;
+        self.first_report = true;
     }
 
     pub fn snap(&mut self) {
