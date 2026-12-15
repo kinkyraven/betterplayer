@@ -42,6 +42,27 @@ struct AxisState {
     colour_speed_limited: bool,
 }
 
+impl AxisState {
+    fn start_ramp(&mut self, duration_ms: f64, onset: bool) {
+        self.ramp_from = self.last;
+        self.ramp_ms = 0.0;
+        self.ramp_len_ms = duration_ms;
+        self.ramp_onset = onset;
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum StrokeEnd {
+    Top,
+    Bottom,
+}
+
+#[derive(Clone, Copy)]
+pub struct StrokePark {
+    pub endpoint: StrokeEnd,
+    pub ready: bool,
+}
+
 pub const ONSET_MS: f64 = 1000.0;
 
 pub struct ScriptTable {
@@ -100,8 +121,7 @@ pub struct Mixer {
     external: [Option<f64>; Axis::COUNT],
     fallback: [Fallback; Axis::COUNT],
     live: [Option<f64>; Axis::COUNT],
-    parked: Option<bool>,
-    waiting_for_glide: bool,
+    park: Option<StrokePark>,
     state: [AxisState; Axis::COUNT],
     driven: [bool; Axis::COUNT],
     live_orbit: Orbit,
@@ -132,8 +152,7 @@ impl Mixer {
             external: [None; Axis::COUNT],
             fallback: std::array::from_fn(|_| Fallback::None),
             live: [None; Axis::COUNT],
-            parked: None,
-            waiting_for_glide: false,
+            park: None,
             state: std::array::from_fn(|_| AxisState::default()),
             driven: [false; Axis::COUNT],
             live_orbit: Orbit::default(),
@@ -254,7 +273,7 @@ impl Mixer {
         let i = axis.index();
         let cfg = &self.settings[i];
         if !cfg.enabled
-            || (axis == Axis::L0 && self.parked.is_some())
+            || (axis == Axis::L0 && self.park.is_some())
             || self.external[i].is_some()
             || self.live[i].is_some()
             || cfg.provider != Provider::None
@@ -279,7 +298,7 @@ impl Mixer {
 
     pub fn set_settings(&mut self, axis: Axis, settings: AxisSettings) {
         if axis == Axis::L0 && !settings.enabled {
-            self.park_stroke(None);
+            self.set_stroke_park(None);
         }
         self.settings[axis.index()] = settings;
     }
@@ -290,12 +309,8 @@ impl Mixer {
 
     pub fn set_source(&mut self, axis: Axis, value: Option<f64>) {
         let i = axis.index();
-        if value.is_some() && self.external[i].is_none() && !(axis == Axis::L0 && self.stroke_parked()) {
-            let st = &mut self.state[i];
-            st.ramp_from = st.last;
-            st.ramp_ms = 0.0;
-            st.ramp_len_ms = ONSET_MS;
-            st.ramp_onset = true;
+        if value.is_some() && self.external[i].is_none() && !(axis == Axis::L0 && self.park.is_some()) {
+            self.state[i].start_ramp(ONSET_MS, true);
         }
         self.set_external(axis, value);
     }
@@ -313,28 +328,28 @@ impl Mixer {
 
     pub fn set_live(&mut self, axis: Axis, value: Option<f64>) {
         if axis == Axis::L0 && value.is_some() {
-            self.park_stroke(None);
+            self.set_stroke_park(None);
         }
         self.live[axis.index()] = value.map(|v| v.clamp(0.0, 1.0));
     }
 
-    pub fn park_stroke(&mut self, top: Option<bool>) {
-        if self.parked == top { return; }
-        self.parked = top;
-        self.waiting_for_glide = false;
-        let st = &mut self.state[Axis::L0.index()];
-        st.ramp_from = st.last;
-        st.ramp_ms = 0.0;
-        st.ramp_len_ms = 300.0;
-        st.ramp_onset = true;
+    pub fn set_stroke_park(&mut self, park: Option<StrokePark>) {
+        if self.park.map(|p| p.endpoint) != park.map(|p| p.endpoint) {
+            self.state[Axis::L0.index()].start_ramp(300.0, true);
+        }
+        self.park = park;
     }
 
-    pub fn stroke_parked(&self) -> bool {
-        self.parked.is_some()
+    pub fn stroke_park(&self) -> Option<StrokePark> {
+        self.park
     }
 
-    pub fn wait_for_glide(&mut self, waiting: bool) {
-        self.waiting_for_glide = waiting;
+    pub fn forget_stroke_park(&mut self) {
+        let i = Axis::L0.index();
+        let home = (self.settings[i].min + self.range_max(Axis::L0)) * 0.5;
+        self.state[i].last = home;
+        self.state[i].home_from = home;
+        self.set_stroke_park(None);
     }
 
     pub fn ramping(&self, axis: Axis) -> bool {
@@ -344,11 +359,8 @@ impl Mixer {
 
     pub fn resync(&mut self) {
         for (i, s) in self.state.iter_mut().enumerate() {
-            if i == Axis::L0.index() && self.parked.is_some() { continue; }
-            s.ramp_from = s.last;
-            s.ramp_ms = 0.0;
-            s.ramp_len_ms = self.sync_ms;
-            s.ramp_onset = false;
+            if i == Axis::L0.index() && self.park.is_some() { continue; }
+            s.start_ramp(self.sync_ms, false);
         }
     }
 
@@ -458,14 +470,12 @@ impl Mixer {
             (None, p) => p,
         };
 
-        if axis == Axis::L0 {
-            if let Some(top) = self.parked {
-                if self.waiting_for_glide {
-                    self.driven[i] = true;
-                    return st.last;
-                }
-                value = Some(if top { 1.0 } else { 0.0 });
+        if let Some(park) = self.park.filter(|_| axis == Axis::L0) {
+            if !park.ready {
+                self.driven[i] = true;
+                return st.last;
             }
+            value = Some(match park.endpoint { StrokeEnd::Top => 1.0, StrokeEnd::Bottom => 0.0 });
         }
         self.driven[i] = value.is_some() || self.live[i].is_some();
 
@@ -494,10 +504,7 @@ impl Mixer {
 
         let colour_speed = effect.and_then(|e| e.stroke_speed);
         if st.colour_speed_limited && colour_speed.is_none() && st.ramp_len_ms - st.ramp_ms <= 150.0 {
-            st.ramp_from = st.last;
-            st.ramp_ms = 0.0;
-            st.ramp_len_ms = 150.0;
-            st.ramp_onset = true;
+            st.start_ramp(150.0, true);
         }
         st.colour_speed_limited = colour_speed.is_some();
 
@@ -720,17 +727,21 @@ mod tests {
         m.set_settings(Axis::L0, AxisSettings {
             min: 0.2, max: 0.8, invert: true, speed_limit: 0.0, ..AxisSettings::default()
         });
-        m.park_stroke(Some(true));
+        let top = StrokePark { endpoint: StrokeEnd::Top, ready: true };
+        let bottom = StrokePark { endpoint: StrokeEnd::Bottom, ready: true };
+        m.set_stroke_park(Some(StrokePark { ready: false, ..top }));
+        assert_eq!(m.tick(0.0, 1500.0)[0], 0.5, "a connect glide doesn't consume the ramp");
+        m.set_stroke_park(Some(top));
         assert!((m.tick(0.0, 150.0)[0] - 0.65).abs() < 1e-9);
         m.resync();
-        m.park_stroke(Some(true));
+        m.set_stroke_park(Some(top));
         assert!((m.tick(0.0, 150.0)[0] - 0.8).abs() < 1e-9);
         assert!((m.tick(0.0, 5000.0)[0] - 0.8).abs() < 1e-9);
-        m.park_stroke(Some(false));
+        m.set_stroke_park(Some(bottom));
         assert!((m.tick(0.0, 150.0)[0] - 0.5).abs() < 1e-9);
-        m.park_stroke(Some(true));
+        m.set_stroke_park(Some(top));
         assert!((m.tick(0.0, 150.0)[0] - 0.65).abs() < 1e-9);
-        m.park_stroke(Some(false));
+        m.set_stroke_park(Some(bottom));
         assert!((m.tick(0.0, 300.0)[0] - 0.2).abs() < 1e-9);
     }
 
@@ -739,12 +750,12 @@ mod tests {
         let mut m = Mixer::new();
         m.set_scripts([(Axis::L0, script(&[(0.0, 0.0), (1000.0, 0.0)]))]);
         m.set_settings(Axis::L0, AxisSettings { speed_limit: 1.0, ..AxisSettings::default() });
-        m.park_stroke(Some(true));
+        m.set_stroke_park(Some(StrokePark { endpoint: StrokeEnd::Top, ready: true }));
         assert!((m.tick(0.0, 300.0)[0] - 0.8).abs() < 1e-9);
         assert_eq!(m.tick(0.0, 200.0)[0], 1.0);
         m.set_settings(Axis::L0, AxisSettings::default());
         assert!(m.next_keyframe(Axis::L0, 0.0).is_none());
-        m.park_stroke(None);
+        m.set_stroke_park(None);
         assert_eq!(m.tick(0.0, 1000.0)[0], 0.0);
         assert!(m.next_keyframe(Axis::L0, 0.0).is_some());
     }

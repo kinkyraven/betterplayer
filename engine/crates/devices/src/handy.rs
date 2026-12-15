@@ -957,18 +957,7 @@ mod tests {
     }
 
     fn ctx(media_ms: f64, paused: bool) -> TickContext {
-        TickContext {
-            manual_axes: [false; Axis::COUNT],
-            estim_manual: false,
-            stop_on_pause: true,
-            estim_volume: crate::ramp::VolumeSettings::default(),
-            media_ms,
-            stroke_next: None,
-            points: [None; bp_script::Axis::COUNT],
-            playing: !paused,
-            rate: 1.0,
-            interval_ms: 10,
-        }
+        TickContext { media_ms, playing: !paused, ..crate::output::context() }
     }
 
     fn script() -> Script {

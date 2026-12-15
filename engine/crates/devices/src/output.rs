@@ -45,6 +45,7 @@ pub struct Keyframe {
 #[derive(Clone, Copy, Debug)]
 pub struct TickContext {
     pub media_ms: f64,
+    pub stroke_parked: bool,
     pub stroke_next: Option<Keyframe>,
     pub points: [Option<Point>; Axis::COUNT],
     pub playing: bool,
@@ -106,7 +107,6 @@ pub struct Output {
     pub ramp: Ramp,
     pub session_scale: f64,
     pub sensation_scale: f64,
-    pub stroke_parked: bool,
     park_target: bool,
     sent_park: bool,
     pub pain_frame: Option<crate::pain::Frame>,
@@ -184,7 +184,6 @@ impl Output {
             ramp: Ramp::default(),
             session_scale: 1.0,
             sensation_scale: 1.0,
-            stroke_parked: false,
             park_target: false,
             sent_park: false,
             pain_frame: None,
@@ -265,7 +264,7 @@ impl Output {
             }
             Some((until, true)) if now < until => None,
             Some(_) => {
-                self.glide = None;
+                if self.last[Axis::L0.index()].is_some() { self.glide = None; }
                 Some(interval_ms)
             }
             None => Some(interval_ms),
@@ -430,7 +429,7 @@ impl Output {
             return None;
         }
         match &self.state {
-            State::Connected(Link::Lines(_)) => Some(self.glide.is_none_or(|(until, _)| now >= until)),
+            State::Connected(Link::Lines(_)) => Some(self.glide.is_none_or(|(until, _)| self.last[Axis::L0.index()].is_some() && now >= until)),
             State::Connected(Link::Ossm(link)) => link.stroke_ready(now),
             State::Connected(Link::Buttplug(link)) => link.stroke_ready(now),
             State::Connected(Link::Toy(toy)) => toy.stroke_ready(now),
@@ -450,7 +449,8 @@ impl Output {
         let muted = scale == 0.0;
         let just_muted = self.sensation_scale == 0.0 && !self.sensation_muted;
         let was_parked = self.sent_park;
-        self.sent_park = self.stroke_parked && self.park_target && !muted;
+        let parking = ctx.stroke_parked && driven[Axis::L0.index()];
+        self.sent_park = parking && self.park_target && !muted;
         self.sensation_muted = self.sensation_scale == 0.0;
         if self.sensation_scale == 1.0 { self.rest = [None; Axis::COUNT]; }
         if just_muted {
@@ -489,7 +489,7 @@ impl Output {
         let ctx = if muted { &muted_ctx } else if pain.is_some_and(|p| p.testing) { &pain_ctx } else { ctx };
         let mut ramped = (*values, *driven);
         let mut clamps = session_clamps(self.clamps, self.session_scale, scale, self.profile);
-        if self.stroke_parked && !self.park_target {
+        if ctx.stroke_parked && !self.park_target {
             clamps[Axis::L0.index()].enabled = false;
         }
         let (values, driven) =
@@ -500,7 +500,7 @@ impl Output {
                 let c = self.clamps[i];
                 let volume = if ramped.1[i] { ramped.0[i] } else { 1.0 };
                 let boost_axis = ctx.estim_volume.boost.axis.index();
-                let manual_stroke = self.stroke_parked && boost_axis == Axis::L0.index();
+                let manual_stroke = ctx.stroke_parked && boost_axis == Axis::L0.index();
                 let boost_source = (driven[boost_axis] && !manual_stroke).then_some(values[boost_axis]);
                 let target = ctx.estim_volume.target(volume, c.min, c.max, boost_source) * self.session_scale;
                 let source_active = [Axis::EA, Axis::EB, Axis::EV, Axis::E1, Axis::E2, Axis::E3, Axis::E4]
@@ -561,7 +561,7 @@ impl Output {
         let shaken: [f64; Axis::COUNT];
         let mut shaking = false;
         let values = match self.vibration {
-            Some(v) if !self.stroke_parked && self.profile == Profile::Stroker && driven[v.source.index()] && matches!(self.state, State::Connected(Link::Lines(_) | Link::Ossm(_))) => {
+            Some(v) if !parking && self.profile == Profile::Stroker && driven[v.source.index()] && matches!(self.state, State::Connected(Link::Lines(_) | Link::Ossm(_))) => {
                 shaking = true;
                 let offset = v.offset(values[v.source.index()], &mut self.vibration_phase, ctx.interval_ms as f64);
                 let mut out = *values;
@@ -607,6 +607,10 @@ impl Output {
                 {
                     return false;
                 }
+                let l0 = Axis::L0.index();
+                if self.glide.is_some() && self.last[l0].is_none() && clamps[l0].enabled && !muted {
+                    self.glide = Some((t0 + Duration::from_millis(CONNECT_GLIDE_MS as u64), false));
+                }
                 match self.line_interval(t0, ctx.interval_ms.max(min)) {
                     Some(ms) => ms,
                     None => return false,
@@ -645,7 +649,7 @@ impl Output {
             State::Connected(Link::Buttplug(bp)) => {
                 let mut clamps = clamps;
                 if muted { clamps[Axis::L0.index()].enabled = false; }
-                match bp.send(values, &clamps, ctx.interval_ms, &level_active, stroke_next, points[Axis::V0.index()], self.stroke_parked) {
+                match bp.send(values, &clamps, ctx.interval_ms, &level_active, stroke_next, points[Axis::V0.index()], ctx.stroke_parked) {
                     Ok(true) => Ok(()),
                     Ok(false) => return false,
                     Err(e) => Err(e),
@@ -695,7 +699,7 @@ impl Output {
             }
             State::Connected(Link::Toy(toy)) => {
                 let active = std::array::from_fn(|i| driven[i] && level_active[i]);
-                match toy.send_scaled(values, &clamps, ctx.interval_ms, &active, scale, stroke_next, &points, self.stroke_parked) {
+                match toy.send_scaled(values, &clamps, ctx.interval_ms, &active, scale, stroke_next, &points, parking) {
                     Ok(true) => Ok(()),
                     Ok(false) => return false,
                     Err(e) => Err(e),
@@ -955,6 +959,23 @@ fn stroke(hosted: Option<&(Vec<(Axis, Arc<Script>)>, Media)>) -> Option<&Script>
 }
 
 #[cfg(test)]
+pub(crate) fn context() -> TickContext {
+    TickContext {
+        media_ms: 0.0,
+        stroke_parked: false,
+        stroke_next: None,
+        points: [None; Axis::COUNT],
+        playing: true,
+        manual_axes: [false; Axis::COUNT],
+        estim_manual: false,
+        stop_on_pause: true,
+        estim_volume: VolumeSettings::default(),
+        rate: 1.0,
+        interval_ms: 10,
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1016,10 +1037,6 @@ mod tests {
         o.send(&values, &driven, &ctx);
         let units = o.last[Axis::L0.index()].unwrap() as f64 / 9999.0;
         assert!((units - 0.9).abs() < 0.01, "{units}");
-    }
-
-    fn context() -> TickContext {
-        TickContext { media_ms: 0.0, stroke_next: None, points: [None; Axis::COUNT], playing: true, manual_axes: [false; Axis::COUNT], estim_manual: false, stop_on_pause: true, estim_volume: crate::ramp::VolumeSettings::default(), rate: 1.0, interval_ms: 10 }
     }
 
     fn volume_units(o: &Output) -> u16 {
@@ -1412,7 +1429,7 @@ mod toy_tests {
         link.set_axes(&HashMap::from([(0, Some(Axis::R0))]));
         let mut o = Output::new(1, Transport::Udp { host: "127.0.0.1".into(), port: receiver.local_addr().unwrap().port() }, Profile::Stroker);
         o.state = State::Connected(Link::Toy(link));
-        let ctx = TickContext { media_ms: 0.0, stroke_next: None, points: [None; Axis::COUNT], playing: true, manual_axes: [false; Axis::COUNT], estim_manual: false, stop_on_pause: true, estim_volume: VolumeSettings::default(), rate: 1.0, interval_ms: 100 };
+        let ctx = TickContext { interval_ms: 100, ..context() };
         let mut values = [0.5; Axis::COUNT];
         values[Axis::R0.index()] = 0.9;
         let mut driven = [false; Axis::COUNT];
@@ -1435,7 +1452,7 @@ mod toy_tests {
         link.set_levels(&HashMap::from([(0, LevelMap { floor: 0.4, cap: 0.8, ..LevelMap::default() })]));
         let mut o = Output::new(1, Transport::Udp { host: "127.0.0.1".into(), port: receiver.local_addr().unwrap().port() }, Profile::Stroker);
         o.state = State::Connected(Link::Toy(link));
-        let ctx = TickContext { media_ms: 0.0, stroke_next: None, points: [None; Axis::COUNT], playing: true, manual_axes: [true; Axis::COUNT], estim_manual: true, stop_on_pause: false, estim_volume: VolumeSettings::default(), rate: 1.0, interval_ms: 100 };
+        let ctx = TickContext { manual_axes: [true; Axis::COUNT], estim_manual: true, stop_on_pause: false, interval_ms: 100, ..context() };
         let values = [1.0; Axis::COUNT];
         let driven = [true; Axis::COUNT];
         o.session_scale = 0.5;
@@ -1478,7 +1495,7 @@ mod toy_tests {
         link.set_axes(&HashMap::from([(0, Some(Axis::V0))]));
         let mut output = Output::new(1, Transport::Udp { host: "127.0.0.1".into(), port: receiver.local_addr().unwrap().port() }, Profile::Stroker);
         output.state = State::Connected(Link::Toy(link));
-        let mut ctx = TickContext { media_ms: 0.0, stroke_next: None, points: [None; Axis::COUNT], playing: true, manual_axes: [false; Axis::COUNT], estim_manual: false, stop_on_pause: true, estim_volume: crate::ramp::VolumeSettings::default(), rate: 1.0, interval_ms: 100 };
+        let mut ctx = TickContext { interval_ms: 100, ..context() };
         let mut driven = [false; Axis::COUNT];
         driven[Axis::V0.index()] = true;
         let values = [0.6; Axis::COUNT];
@@ -1507,7 +1524,7 @@ mod toy_tests {
         assert!(output.set_feature_level(0, Some(LevelMap { cap: 0.5, ..LevelMap::default() })));
         link.set_levels(&output.feature_levels);
         output.state = State::Connected(Link::Toy(link));
-        let mut ctx = TickContext { media_ms: 0.0, stroke_next: None, points: [None; Axis::COUNT], playing: true, manual_axes: [false; Axis::COUNT], estim_manual: false, stop_on_pause: false, estim_volume: crate::ramp::VolumeSettings::default(), rate: 1.0, interval_ms: 100 };
+        let mut ctx = TickContext { stop_on_pause: false, interval_ms: 100, ..context() };
         let mut driven = [false; Axis::COUNT];
         driven[Axis::V0.index()] = true;
         let values = [1.0; Axis::COUNT];
@@ -1538,7 +1555,7 @@ mod toy_tests {
         }
         o.glide = None;
         o.clamps[Axis::V0.index()].min = 0.4;
-        let mut ctx = TickContext { media_ms: 0.0, stroke_next: None, points: [None; Axis::COUNT], playing: true, manual_axes: [false; Axis::COUNT], estim_manual: false, stop_on_pause: true, estim_volume: crate::ramp::VolumeSettings::default(), rate: 1.0, interval_ms: 10 };
+        let mut ctx = context();
         let mut driven = [false; Axis::COUNT];
         driven[Axis::L0.index()] = true;
         driven[Axis::V0.index()] = true;

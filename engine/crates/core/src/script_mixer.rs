@@ -1,7 +1,7 @@
 use std::ops::Deref;
 use std::sync::Arc;
 
-use bp_axes::{AxisSettings, Fallback, Frame, Mixer, ScriptEffect, ScriptTable};
+use bp_axes::{AxisSettings, Fallback, Frame, Mixer, ScriptEffect, ScriptTable, StrokePark};
 use bp_devices::{AxisClamp, Profile, Transport};
 use bp_script::{Axis, Script};
 
@@ -55,14 +55,14 @@ impl ScriptMixer {
         self.multi.set_live(axis, value);
     }
 
-    pub fn park_stroke(&mut self, top: Option<bool>) {
-        self.single.park_stroke(top);
-        self.multi.park_stroke(top);
+    pub fn set_stroke_park(&mut self, park: Option<StrokePark>) {
+        self.single.set_stroke_park(park);
+        self.multi.set_stroke_park(park);
     }
 
-    pub fn wait_for_glide(&mut self, waiting: bool) {
-        self.single.wait_for_glide(waiting);
-        self.multi.wait_for_glide(waiting);
+    pub fn forget_stroke_park(&mut self) {
+        self.single.forget_stroke_park();
+        self.multi.forget_stroke_park();
     }
 
     pub fn set_external(&mut self, axis: Axis, value: Option<f64>) {

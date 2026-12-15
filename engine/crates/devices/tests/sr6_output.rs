@@ -49,6 +49,7 @@ fn sr6_stream_output_preserves_all_six_axes_ranges_and_timed_moves() {
     }
     let mut context = TickContext {
         media_ms: 0.0,
+        stroke_parked: false,
         stroke_next: None,
         points: [None; Axis::COUNT],
         playing: true,
