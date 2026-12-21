@@ -1,4 +1,4 @@
-import { ArrowLeft, ArrowRight, Bookmark, Crosshair, ExternalLink, Home, Lock, Maximize, Minimize, Plus, RefreshCw, Shield, ShieldOff, Star, Volume2, VolumeX, X } from 'lucide-react'
+import { ArrowLeft, ArrowRight, Bookmark, Crosshair, ExternalLink, Home, Lock, Maximize, Plus, RefreshCw, Shield, ShieldOff, Star, Volume2, VolumeX, X } from 'lucide-react'
 import * as Popover from '@radix-ui/react-popover'
 import { useEffect, useLayoutEffect, useRef, useState, type FormEvent, type PointerEvent as ReactPointerEvent } from 'react'
 import { flushSync } from 'react-dom'
@@ -9,6 +9,7 @@ import { electron } from '@/node'
 import { TrackBar } from '@/components/tracking/TrackBar'
 import { IconButton } from '@/components/ui/IconButton'
 import { Button } from '@/components/ui/Button'
+import { ExitFullscreen } from '@/components/ui/ExitFullscreen'
 import { cx } from '@/lib/cx'
 import { useBrowser } from '@/state/browser'
 import { useUi } from '@/state/ui'
@@ -393,9 +394,11 @@ function AddressRow({ adBlockOpen, onAdBlockOpen }: { adBlockOpen: boolean; onAd
         <Bookmark fill={bookmarksBar ? 'currentColor' : 'none'} />
       </IconButton>
       <AdBlockButton open={adBlockOpen} onOpenChange={onAdBlockOpen} />
-      <IconButton label={fullscreen ? t('browser.addr.exitFullscreen') : t('browser.addr.fullscreen')} onClick={() => void toggleFullscreen()}>
-        {fullscreen ? <Minimize /> : <Maximize />}
-      </IconButton>
+      {fullscreen ? <ExitFullscreen inline /> : (
+        <IconButton label={t('browser.addr.fullscreen')} onClick={() => void toggleFullscreen(true)}>
+          <Maximize />
+        </IconButton>
+      )}
       {tab?.video?.present && (
         <Button variant={tracking ? 'default' : 'primary'} className={cx(tracking && 'on')} onClick={() => (tracking ? stop() : void start('browser'))}>
           <Crosshair />

@@ -28,6 +28,7 @@ import { PlayerScreen } from '@/screens/player/PlayerScreen'
 import { SessionScreen } from '@/screens/session/SessionScreen'
 import { SettingsScreen } from '@/screens/settings/SettingsScreen'
 import { UtilitiesScreen } from '@/screens/utilities/UtilitiesScreen'
+import { ExitFullscreen } from '@/components/ui/ExitFullscreen'
 import { Glass } from '@/components/ui/Glass'
 import { Prompt } from '@/components/ui/Prompt'
 import { useGame } from '@/state/game'
@@ -151,6 +152,7 @@ export function App() {
     return (
       <>
         <FirstStart />
+        {fullscreen && <ExitFullscreen />}
         <QuestPairDialog />
       </>
     )
@@ -158,6 +160,7 @@ export function App() {
     return (
       <>
         <MediaCentreShell />
+        {fullscreen && <ExitFullscreen />}
         <QuestPairDialog />
       </>
     )
@@ -165,6 +168,7 @@ export function App() {
     <div className={cx('window', fullscreen && 'is-fullscreen', gameRunning && 'game-running')}>
       {!fullscreen && <TitleBar />}
       {!fullscreen && <Rail />}
+      {fullscreen && screen !== 'browser' && <ExitFullscreen />}
       {fullscreen && <AccountPanel floating />}
       {fullscreen && <HoldToast />}
       <ProfilePhotoDialog />

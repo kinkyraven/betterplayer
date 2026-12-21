@@ -1,0 +1,27 @@
+.fullscreen-edge {
+  position: fixed;
+  inset: 0 0 auto;
+  height: 6px;
+  z-index: 20;
+  display: flex;
+  justify-content: center;
+  -webkit-app-region: no-drag;
+}
+
+.fullscreen-edge .btn {
+  height: 36px;
+  padding: 0 16px;
+  border-radius: 0 0 var(--r-lg) var(--r-lg);
+  background: var(--popover);
+  backdrop-filter: var(--blur);
+  box-shadow: var(--shadow);
+  visibility: hidden;
+  opacity: 0;
+  transition: opacity var(--t-fast) var(--ease) 200ms, visibility 0s calc(200ms + var(--t-fast));
+}
+.fullscreen-edge:hover .btn {
+  visibility: visible;
+  opacity: 1;
+  transition-delay: 0s;
+}
+.fullscreen-edge .btn:hover { background: var(--bg-2); }
