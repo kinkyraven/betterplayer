@@ -1192,6 +1192,11 @@ impl Engine {
         Ok(Engine { inner, buffers, pishock_enabled: false, pishock_outputs: Vec::new() })
     }
 
+    #[napi(ts_return_type = "Promise<boolean>")]
+    pub fn started(&self) -> AsyncTask<Started> {
+        AsyncTask::new(Started { startup: self.inner.player.startup().clone() })
+    }
+
     #[napi(ts_return_type = "Promise<MediaInfo>")]
     pub fn load(
         &self,
@@ -1208,7 +1213,7 @@ impl Engine {
         self.inner.clear_estim_audio();
         Ok(AsyncTask::with_optional_signal(
             LoadScripts {
-                loader: self.inner.loader(),
+                loader: self.inner.next_load(),
                 path,
                 start_seconds: Some(start_seconds),
                 end_seconds,
@@ -3508,9 +3513,13 @@ impl Task for LoadScripts {
         if self.cancelled.load(Ordering::Relaxed) {
             return Err(Error::new(Status::Cancelled, "Media load cancelled"));
         }
-        Ok(self
+        let pool = self
             .loader
-            .pool_for(&self.path, self.scripts_path.as_deref(), &self.script_folders))
+            .pool_for(&self.path, self.scripts_path.as_deref(), &self.script_folders);
+        if self.start_seconds.is_some() {
+            self.loader.wait_started().map_err(err)?;
+        }
+        Ok(pool)
     }
 
     fn resolve(&mut self, _env: Env, pool: Self::Output) -> Result<Self::JsValue> {
@@ -3528,7 +3537,8 @@ impl Task for LoadScripts {
                     self.headers.as_deref(),
                     self.end_seconds,
                 )
-                .map_err(err)?,
+                .map_err(err)?
+                .ok_or_else(|| Error::new(Status::Cancelled, "Media load cancelled"))?,
             None => self
                 .loader
                 .apply_current(std::path::Path::new(&self.path), pool, &self.variants)
@@ -3538,6 +3548,27 @@ impl Task for LoadScripts {
             path: m.path.to_string_lossy().into_owned(),
             scripts: m.scripts.into_iter().map(script_info_js).collect(),
         })
+    }
+}
+
+pub struct Started {
+    startup: Arc<bp_player::Startup>,
+}
+
+impl Task for Started {
+    type Output = bool;
+    type JsValue = bool;
+
+    fn compute(&mut self) -> Result<Self::Output> {
+        match self.startup.wait() {
+            Ok(()) => Ok(true),
+            Err(_) if self.startup.closed() => Ok(false),
+            Err(e) => Err(err(e)),
+        }
+    }
+
+    fn resolve(&mut self, _env: Env, up: Self::Output) -> Result<Self::JsValue> {
+        Ok(up)
     }
 }
 

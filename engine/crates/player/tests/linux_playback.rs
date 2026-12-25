@@ -106,6 +106,7 @@ fn linux_playback_upscaling_and_multiple_players() {
     for bgra in [true, false] {
         let opts = PlayerOptions { bgra, async_readback: bgra, verbose: true, mpv_options: vec![("osd-level".into(), "0".into())], ..Default::default() };
         let player = Player::new(640, 360, opts, None).unwrap();
+        player.startup().wait().unwrap();
         assert!(player.enhance_capabilities().gpu.is_some());
         player.load(video.0.to_str().unwrap(), Some(0.5)).unwrap();
         let first = wait_for_frame(&player, Upscaler::Off, 640, 360);

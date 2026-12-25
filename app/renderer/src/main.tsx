@@ -64,10 +64,18 @@ async function boot() {
   void startI18n().catch((error: unknown) => report('i18n', error))
   await new Promise<void>((resolve) => requestAnimationFrame(() => setTimeout(resolve)))
   performance.mark('shell-painted')
+  const fail = (error: unknown) => {
+    report('boot', error)
+    flushSync(() => reactRoot.render(<RecoverScreen />))
+  }
   try {
     useLibrary.getState().init()
     createEngine()
     performance.mark('engine-created')
+    engine.started().catch((error) => {
+      useDevices.getState().disconnectAll()
+      fail(error)
+    })
 
     const settings = await useSettings.getState().load()
     engine.setHwdec(settings.playback.hwdec)
@@ -116,8 +124,7 @@ async function boot() {
     if (fileArg) void usePlayer.getState().open(fileArg.slice('--bp-file='.length), startArg ? Number(startArg.slice('--bp-start='.length)) : undefined)
     on('app:openFile', (path) => void usePlayer.getState().open(path))
   } catch (error) {
-    report('boot', error)
-    flushSync(() => reactRoot.render(<RecoverScreen />))
+    fail(error)
   }
 }
 

@@ -23,6 +23,8 @@ interface DevicesState {
   held: boolean
   setHeld: (held: boolean) => void
   connectSaved: (configs: OutputConfig[]) => void
+  stopped: boolean
+  disconnectAll: () => void
   add: (config: OutputConfig) => Promise<number>
   remove: (id: number) => Promise<void>
   reconnect: (id: number) => void
@@ -140,7 +142,7 @@ export function hasRestimOutput(outputs: ConfiguredOutput[]): boolean {
 }
 
 export const useDevices = create<DevicesState>()((set, get) => {
-  const saved = (s: Settings): Settings => ({ ...s, devices: { ...s.devices, outputs: get().outputs.map((o) => o.config) } })
+  const saved = (s: Settings): Settings => (get().stopped ? s : { ...s, devices: { ...s.devices, outputs: get().outputs.map((o) => o.config) } })
   const persist = () => useSettings.getState().update(saved)
   const persistDebounced = () => useSettings.getState().updateDebounced(saved)
   const seedAudio = () => {
@@ -151,11 +153,13 @@ export const useDevices = create<DevicesState>()((set, get) => {
     states: {},
     selectedId: null,
     held: false,
+    stopped: false,
     setHeld: (held) => {
       engine.holdSensation(held)
       set({ held })
     },
     connectSaved: (configs) => {
+      if (get().stopped) return
       engine.setPishockEnabled(isPremium(useAccount.getState()))
       for (const c of configs) track(`device.${c.kind}`)
       const outputs = configs.map(connect)
@@ -164,7 +168,14 @@ export const useDevices = create<DevicesState>()((set, get) => {
       if (configs.some(c => !c.id)) void persist()
       pushParams()
     },
+    disconnectAll: () => {
+      const { outputs } = get()
+      set({ stopped: true, outputs: [], states: {}, selectedId: null })
+      for (const output of outputs) if (isEngineOutput(output)) engine.disconnect(output.id)
+      if (audioOutputOf(outputs)) pushAudio(null)
+    },
     add: async (config) => {
+      if (get().stopped) throw new Error('The engine did not start')
       if (config.kind === 'pishock' && !isPremium(useAccount.getState())) throw new Error(t('common.supporterOnly'))
       if (config.kind === 'audio' && audioOutputOf(get().outputs)) throw new Error('Estim audio is already added')
       const output = connect(config)

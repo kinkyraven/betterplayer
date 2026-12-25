@@ -169,6 +169,29 @@ fn stop_start_resize_and_overlapping_players_preserve_pixels() {
     }
 }
 
+#[test]
+#[ignore = "requires ffmpeg, libmpv and a working GL driver"]
+fn a_file_opened_during_the_start_shows_its_picture() {
+    let fixtures = Fixtures::new();
+    let path = fixtures.0.join("h264.mov");
+    for cycle in 0..20 {
+        let mut first = Buffers::new(2, 2);
+        let mut buffers = Buffers::new(320, 180);
+        let mut player = Player::new(2, 2, options(None, true), None).unwrap();
+        player.resize(2, 2, Some(first.external())).unwrap();
+        if cycle % 2 == 1 {
+            std::thread::sleep(Duration::from_millis(cycle * 25));
+        }
+        player.resize(320, 180, Some(buffers.external())).unwrap();
+        first.check_guards();
+        drop(first);
+        open(&player, &path);
+        player.close();
+        buffers.check_guards();
+        assert_eq!(player.stats().gl_errors, 0, "cycle {cycle}: {:?}", player.stats());
+    }
+}
+
 #[cfg(windows)]
 #[test]
 #[ignore = "requires ffmpeg with hevc_nvenc, libmpv and a D3D11 HEVC decoder"]

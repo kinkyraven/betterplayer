@@ -274,6 +274,7 @@ export const usePlayer = create<PlayerState>()((set, get) => {
 
     open: async (path, startSeconds, playlist, showPlayer = true, signal, handoff, endSeconds) => {
       if (signal?.aborted) return
+      const callerSignal = signal
       browserLoad?.abort()
       browserLoad = handoff ? new AbortController() : null
       if (browserLoad) signal = signal ? AbortSignal.any([signal, browserLoad.signal]) : browserLoad.signal
@@ -351,6 +352,7 @@ export const usePlayer = create<PlayerState>()((set, get) => {
         const password = isRemoteMedia(path) ? settings.remote.sourcePassword : ''
         const start = startSeconds ?? (video.position !== undefined ? video.position / 1000 : undefined)
         const current = () => !signal?.aborted && token === openToken && get().path === path
+        const superseded = (error: unknown) => !current() || (error as { code?: string } | null)?.code === 'Cancelled'
         const loadPage = (position = start) => engine.load(path, position, video.variants, remote?.scriptsPath, remote?.headers ?? (password ? `Authorization: ${basicAuth(password)}` : undefined), signal, scriptFolders, endSeconds)
         const loadMedia = async () => {
           if (!handoff?.url) return loadPage()
@@ -366,22 +368,27 @@ export const usePlayer = create<PlayerState>()((set, get) => {
                   set({ scripts: loaded.scripts })
                   engine.play()
                 }).catch((error: unknown) => {
-                  if (current()) set((state) => ({ snapshot: { ...state.snapshot, error: String(error) } }))
+                  if (!superseded(error)) set((state) => ({ snapshot: { ...state.snapshot, error: String(error) } }))
                 })
               }
             }
             return info
           } catch (error) {
-            if (!current()) throw error
+            if (superseded(error)) throw error
             return loadPage()
           }
         }
         const loading = loadMedia()
         void loadEstimAudio(path, () => (get().path === path ? get().video.estimAudio : undefined))
-        const [standIn, loaded] = await Promise.all([
+        const opened = await Promise.all([
           isRemoteMedia(path) ? invoke('remote:scripts', path) : null,
           loading,
-        ])
+        ]).catch((error: unknown) => {
+          if (superseded(error) && !callerSignal?.aborted) return null
+          throw error
+        })
+        if (!opened) return
+        const [standIn, loaded] = opened
         if (signal?.aborted || token !== openToken || get().path !== path) return
         const info = standIn ? await engine.loadScripts(standIn, video.variants).catch(() => loaded) : loaded
         if (signal?.aborted || token !== openToken || get().path !== path) return

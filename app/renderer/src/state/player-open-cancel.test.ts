@@ -92,6 +92,25 @@ it('passes cancellation to native loading and suppresses playback after an abort
   expect(mocks.engine.play).not.toHaveBeenCalled()
 })
 
+it('drops a load the engine superseded, without an error or a retry', async () => {
+  const cancelled = Object.assign(new Error('Media load cancelled'), { code: 'Cancelled' })
+  let reject!: (error: Error) => void
+  mocks.engine.load.mockReturnValueOnce(new Promise((_, fail) => { reject = fail }))
+  const first = player.getState().open('/first.mp4')
+  await vi.waitFor(() => expect(mocks.engine.load).toHaveBeenCalledOnce())
+  const second = player.getState().open('/second.mp4')
+  await second
+  reject(cancelled)
+  await expect(first).resolves.toBeUndefined()
+  expect(player.getState().path).toBe('/second.mp4')
+  expect(mocks.engine.play).toHaveBeenCalledOnce()
+  mocks.engine.load.mockRejectedValueOnce(cancelled)
+  await expect(player.getState().open('/third.mp4')).resolves.toBeUndefined()
+  expect(mocks.engine.load).toHaveBeenCalledTimes(3)
+  mocks.engine.load.mockRejectedValueOnce(new Error('no GPU'))
+  await expect(player.getState().open('/fourth.mp4')).rejects.toThrow('no GPU')
+})
+
 it("shows the library's quick projection answer before the file loads, not the name's first", async () => {
   const vr180 = { projection: { kind: 'equirect180', layout: 'sbs', fov: 190, swapEyes: false }, source: 'picture' }
   mocks.invoke.mockImplementation(async (channel) => channel === 'library:projection' ? vr180 : null)

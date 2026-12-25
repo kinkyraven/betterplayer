@@ -166,3 +166,15 @@ it('resumes fallback from the current position after playback has progressed', a
   await flush()
   expect(mocks.engine.load).toHaveBeenLastCalledWith(handoff.pageUrl, 142.75, undefined, undefined, undefined, expect.any(AbortSignal), undefined, undefined)
 })
+
+it.each(['close', 'another open', 'an unload'])('never retries the page for a direct load superseded by %s', async (by) => {
+  const direct = deferred<{ scripts: [] }>()
+  mocks.engine.load.mockReturnValueOnce(direct.promise)
+  const opening = open()
+  await vi.waitFor(() => expect(mocks.engine.load).toHaveBeenCalledOnce())
+  if (by === 'close') player.getState().close()
+  if (by === 'another open') await player.getState().open('/next.mp4')
+  direct.reject(Object.assign(new Error('Media load cancelled'), { code: 'Cancelled' }))
+  await expect(opening).resolves.toBeUndefined()
+  expect(mocks.engine.load.mock.calls.map((call) => call[0])).toEqual(by === 'another open' ? [handoff.url, '/next.mp4'] : [handoff.url])
+})

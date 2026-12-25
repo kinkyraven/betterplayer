@@ -32,7 +32,7 @@ const serialState: OutputState = { id: 1, kind: 'serial', address: 'COM3', profi
 const audioId = () => useDevices.getState().outputs.find((o) => o.config.kind === 'audio')?.id ?? -1
 
 beforeEach(() => {
-  useDevices.setState({ outputs: [], states: {}, selectedId: null })
+  useDevices.setState({ outputs: [], states: {}, selectedId: null, stopped: false })
   vi.clearAllMocks()
 })
 
@@ -73,6 +73,26 @@ it('turns the engine output off when removed and drops its state', async () => {
   expect(native.disconnect).not.toHaveBeenCalled()
   expect(useDevices.getState().outputs).toEqual([])
   expect(useDevices.getState().states[id]).toBeUndefined()
+})
+
+it('disconnects every output for good and leaves the saved list alone', async () => {
+  useDevices.getState().connectSaved([serial, { ...audio, id: undefined }])
+  const save = vi.mocked(useSettings.getState().update).mock.lastCall![0]
+  vi.mocked(useSettings.getState().update).mockClear()
+  useDevices.getState().disconnectAll()
+  expect(native.disconnect).toHaveBeenCalledExactlyOnceWith(1)
+  expect(native.setEstimAudioOutput).toHaveBeenLastCalledWith({ device: undefined, delayMs: 0, volume: 1 })
+  expect(useDevices.getState()).toMatchObject({ outputs: [], states: {}, selectedId: null })
+
+  vi.clearAllMocks()
+  useDevices.getState().connectSaved([{ ...serial, id: undefined }, audio])
+  await expect(useDevices.getState().add(serial)).rejects.toThrow()
+  expect(native.connect).not.toHaveBeenCalled()
+  expect(native.setEstimAudioOutput).not.toHaveBeenCalled()
+  expect(useSettings.getState().update).not.toHaveBeenCalled()
+  expect(useSettings.getState().updateDebounced).not.toHaveBeenCalled()
+  const settings = { ...defaultSettings(), devices: { ...defaultSettings().devices, outputs: [serial, audio] } }
+  expect(save(settings)).toEqual(settings)
 })
 
 it('reconnects by reading the sound outputs again and pushing it, keeping its id', () => {

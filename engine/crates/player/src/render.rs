@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use crate::frames::{External, Frames, frame_len};
 use crate::gl_context::{GlContext, Gpu};
 use crate::mpv::*;
+use crate::startup::{Starting, Startup};
 use crate::stats::RenderStats;
 use crate::vr::{Headset, VrStatus, VrView};
 #[cfg(windows)]
@@ -345,13 +346,14 @@ pub fn spawn(
     cfg: RenderConfig,
     has_video: Arc<AtomicBool>,
     vr: Arc<Mutex<Option<VrStatus>>>,
+    started: impl FnOnce(String) + Send + 'static,
     #[cfg(target_os = "macos")] apple: Arc<std::sync::Mutex<crate::enhance::AppleUpscaling>>,
     #[cfg(windows)] dlss: Arc<std::sync::Mutex<crate::enhance::DlssShared>>,
     #[cfg(windows)] frame_gen: Arc<std::sync::Mutex<crate::enhance::FrameGenShared>>,
-) -> Result<(Sender<Msg>, JoinHandle<()>, String), String> {
+) -> Result<(Sender<Msg>, JoinHandle<()>, Arc<Startup>), String> {
     let (tx, rx) = channel::<Msg>();
     let callback = Box::new(tx.clone());
-    let (ready_tx, ready_rx) = channel::<Result<String, String>>();
+    let (startup, starting) = Startup::new();
     #[cfg(any(target_os = "macos", windows))]
     let wake = tx.clone();
 
@@ -367,7 +369,8 @@ pub fn spawn(
                 cfg,
                 has_video,
                 vr,
-                ready_tx,
+                starting,
+                started,
                 #[cfg(target_os = "macos")]
                 crate::macos::Upscaler::new(apple, wake),
                 #[cfg(windows)]
@@ -377,18 +380,11 @@ pub fn spawn(
             )
         })
         .map_err(|e| e.to_string())?;
+    Ok((tx, handle, startup))
+}
 
-    match ready_rx.recv_timeout(Duration::from_secs(10)) {
-        Ok(Ok(context)) => Ok((tx, handle, context)),
-        Ok(Err(e)) => {
-            let _ = handle.join();
-            Err(e)
-        }
-        Err(_) => {
-            let _ = tx.send(Msg::Stop);
-            Err("render thread did not start in time".into())
-        }
-    }
+fn idle(rx: Receiver<Msg>) {
+    while !matches!(rx.recv(), Ok(Msg::Stop) | Err(_)) {}
 }
 
 fn run(
@@ -400,18 +396,28 @@ fn run(
     cfg: RenderConfig,
     has_video: Arc<AtomicBool>,
     vr: Arc<Mutex<Option<VrStatus>>>,
-    ready: Sender<Result<String, String>>,
+    starting: Starting,
+    started: impl FnOnce(String),
     #[cfg(target_os = "macos")] mut apple: crate::macos::Upscaler,
     #[cfg(windows)] mut dlss: crate::windows::dlss::DlssRender,
     #[cfg(windows)] frame_gen: Arc<Mutex<crate::enhance::FrameGenShared>>,
 ) {
+    if starting.abandoned() {
+        drop(starting);
+        return idle(rx);
+    }
     let gl = match GlContext::new() {
         Ok(g) => Box::new(g),
         Err(e) => {
-            let _ = ready.send(Err(e));
-            return;
+            starting.fail(e);
+            return idle(rx);
         }
     };
+    if starting.abandoned() {
+        drop(gl);
+        drop(starting);
+        return idle(rx);
+    }
     let load_gl = || gl::load_with(|s| {
         let name = CString::new(s).unwrap();
         gl.get_proc_address(&name) as *const c_void
@@ -439,24 +445,22 @@ fn run(
     let mut ctx: *mut mpv_render_context = ptr::null_mut();
     let r = unsafe { mpv_render_context_create(&mut ctx, mpv.handle, params.as_mut_ptr()) };
     if r < 0 {
-        let _ = ready.send(Err(format!("mpv_render_context_create: {}", error_string(r))));
+        starting.fail(format!("mpv_render_context_create: {}", error_string(r)));
         drop(gl);
-        return;
+        return idle(rx);
     }
 
-    let (w, h) = frames.size();
-    let mut target = match Target::new(w, h, None, cfg, gpu) {
-        Ok(t) => t,
-        Err(e) => {
-            unsafe { mpv_render_context_free(ctx) };
-            drop(gl);
-            let _ = ready.send(Err(e));
-            return;
-        }
-    };
-
     unsafe { mpv_render_context_set_update_callback(ctx, Some(on_update), &*callback as *const Sender<Msg> as *mut c_void) };
-    let _ = ready.send(Ok(gl.describe()));
+    started(gl.describe());
+    let target = starting.ready(|half| {
+        let (w, h) = frames.size();
+        Target::new(w, h, half, cfg, gpu)
+    });
+    let Some(mut target) = target else {
+        unsafe { mpv_render_context_free(ctx) };
+        drop(gl);
+        return idle(rx);
+    };
 
     let mut presenting = true;
     let mut skipped_frame = false;

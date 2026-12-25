@@ -7,6 +7,7 @@ mod matte;
 mod mpv;
 pub mod portals;
 mod render;
+mod startup;
 mod stats;
 mod vr;
 #[cfg(target_os = "macos")]
@@ -33,6 +34,7 @@ use frames::Frames;
 use mpv::{Event, Mpv, Property};
 use render::{Msg, RenderConfig};
 use stats::RenderStats;
+pub use startup::Startup;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum PlayerEvent {
@@ -238,6 +240,7 @@ pub struct Player {
     log: Arc<Mutex<Vec<String>>>,
     tx: Option<Sender<Msg>>,
     render: Option<JoinHandle<()>>,
+    startup: Arc<Startup>,
     events: Option<JoinHandle<()>>,
     stop_events: Arc<AtomicBool>,
     bgra: bool,
@@ -272,14 +275,20 @@ pub struct MediaLoader {
     ytdl: String,
     vr: Arc<Mutex<Option<VrStatus>>>,
     audio: Arc<Mutex<OverrideState>>,
+    startup: Arc<Startup>,
 }
 
 impl MediaLoader {
+    pub fn startup(&self) -> &Startup {
+        &self.startup
+    }
+
     pub fn load(&self, path: &str, start_seconds: Option<f64>, remote: Option<&str>) -> Result<(), String> {
         self.load_range(path, start_seconds, remote, None)
     }
 
     pub fn load_range(&self, path: &str, start_seconds: Option<f64>, remote: Option<&str>, end_seconds: Option<f64>) -> Result<(), String> {
+        self.startup.wait()?;
         self.mpv.set_property("http-header-fields", remote.unwrap_or(""))?;
         let _ = self.mpv.set_property("ytdl", if remote.is_some() { "no" } else { &self.ytdl });
         load_file_range(&self.mpv, path, start_seconds, end_seconds, in_headset(&self.vr), &self.audio)
@@ -500,13 +509,24 @@ impl Player {
             let enhance = enhance.lock().unwrap();
             (enhance.dlss(), enhance.frame_gen())
         };
-        let (tx, render, context) = match render::spawn(
+        let started = {
+            #[cfg(target_os = "linux")]
+            let enhance = enhance.clone();
+            let log = log.clone();
+            move |context: String| {
+                push_log(&log, format!("render context: {context}"));
+                #[cfg(target_os = "linux")]
+                enhance.lock().unwrap().set_gpu(context);
+            }
+        };
+        let (tx, render, startup) = match render::spawn(
             mpv.clone(),
             frames.clone(),
             stats.clone(),
             cfg,
             has_video.clone(),
             vr.clone(),
+            started,
             #[cfg(target_os = "macos")]
             enhance.lock().unwrap().apple(),
             #[cfg(windows)]
@@ -521,9 +541,6 @@ impl Player {
                 return Err(e);
             }
         };
-        #[cfg(target_os = "linux")]
-        enhance.lock().unwrap().set_gpu(context.clone());
-        push_log(&log, format!("render context: {context}"));
         *picture_back.lock().unwrap() = Some(tx.clone());
 
         Ok(Player {
@@ -535,6 +552,7 @@ impl Player {
             log,
             tx: Some(tx),
             render: Some(render),
+            startup,
             events: Some(events),
             stop_events,
             bgra: opts.bgra,
@@ -546,11 +564,16 @@ impl Player {
     }
 
     pub fn load(&self, path: &str, start_seconds: Option<f64>) -> Result<(), String> {
+        self.startup.wait()?;
         load_file_range(&self.mpv, path, start_seconds, None, in_headset(&self.vr), &self.audio)
     }
 
     pub fn media_loader(&self) -> MediaLoader {
-        MediaLoader { mpv: self.mpv.clone(), ytdl: self.ytdl.clone(), vr: self.vr.clone(), audio: self.audio.clone() }
+        MediaLoader { mpv: self.mpv.clone(), ytdl: self.ytdl.clone(), vr: self.vr.clone(), audio: self.audio.clone(), startup: self.startup.clone() }
+    }
+
+    pub fn startup(&self) -> &Arc<Startup> {
+        &self.startup
     }
 
     pub fn set_audio_override(&self, wanted: Option<AudioOverride>) {
@@ -667,9 +690,11 @@ impl Player {
     pub fn resize_half(&self, width: u32, height: u32, external: Option<External>, half: Option<Half>) -> Result<(), String> {
         frames::validate_size(width, height, external)?;
         let tx = self.tx.as_ref().ok_or("player closed")?;
-        let done = Arc::new(render::ResizeReply::default());
-        tx.send(Msg::Resize(width, height, external, half, done.clone())).map_err(|_| "render thread gone".to_string())?;
-        done.wait(Duration::from_secs(2))?;
+        if !self.startup.resize(half, || self.frames.reset(width, height, external))? {
+            let done = Arc::new(render::ResizeReply::default());
+            tx.send(Msg::Resize(width, height, external, half, done.clone())).map_err(|_| "render thread gone".to_string())?;
+            done.wait(Duration::from_secs(2))?;
+        }
         let (drawn, _) = Half::layout(half, width, height);
         if let Err(e) = self.enhance.lock().unwrap().set_output(&self.mpv, drawn) {
             push_log(&self.log, format!("enhance after resize: {e}"));
@@ -842,11 +867,14 @@ impl Player {
     }
 
     pub fn close(&mut self) {
+        self.startup.close();
         if let Some(tx) = &self.tx {
             let _ = tx.send(Msg::Stop);
         }
         if let Some(h) = self.render.take() {
-            let _ = h.join();
+            if self.startup.over() {
+                let _ = h.join();
+            }
         }
         self.tx = None;
         let _ = self.mpv.command(&["quit"]);
@@ -969,6 +997,28 @@ mod tests {
         assert_eq!(picture_lag(1.0 / 24.0, 1.0 / 24.0 + 0.0008, 1.0), 1.0 / 24.0, "the measured interval moves a little");
         assert_eq!(picture_lag(1.0 / 24.0, 1.0 / 30.0, 1.0), 1.0 / 30.0, "another file");
         assert_eq!(picture_lag(1.0 / 24.0, 0.0, 1.0), 0.0, "generation stopped");
+    }
+
+    #[test]
+    fn a_player_closed_while_starting_stops_cleanly() {
+        for cycle in 0..50u64 {
+            let mut slots = vec![[7u8; 16]; 3];
+            let external = std::array::from_fn(|i| (slots[i].as_mut_ptr() as usize, 16));
+            let mut player = Player::new(2, 2, PlayerOptions::default(), None).unwrap();
+            player.resize(2, 2, Some(external)).unwrap();
+            let loader = player.media_loader();
+            if cycle % 2 == 1 {
+                thread::sleep(Duration::from_millis(cycle * 15));
+            }
+            let closing = std::time::Instant::now();
+            player.close();
+            assert!(closing.elapsed() < Duration::from_secs(5), "cycle {cycle} took {:?}", closing.elapsed());
+            assert_eq!(Arc::strong_count(&player.frames), 1, "cycle {cycle}: the render thread is still there");
+            assert_eq!(slots, [[7u8; 16]; 3]);
+            if cycle % 2 == 0 {
+                assert!(loader.load("memory://closed", None, None).is_err());
+            }
+        }
     }
 
     #[test]

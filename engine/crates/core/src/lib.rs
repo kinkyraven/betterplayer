@@ -552,6 +552,7 @@ struct Shared {
     follow_file: Mutex<Option<String>>,
     follow_fed: AtomicBool,
     load_error: Mutex<Option<String>>,
+    load_turn: AtomicU64,
     detector_model: Mutex<Option<DetectorModel>>,
     track_axes: Mutex<TrackAxes>,
     track: Mutex<Option<Track>>,
@@ -654,6 +655,7 @@ impl Engine {
             follow_file: Mutex::new(None),
             follow_fed: AtomicBool::new(false),
             load_error: Mutex::new(None),
+            load_turn: AtomicU64::new(0),
             detector_model: Mutex::new(None),
             track_axes: Mutex::new(default_track_axes()),
             track: Mutex::new(None),
@@ -760,9 +762,9 @@ impl Engine {
         start_seconds: Option<f64>,
         variants: &[(Axis, String)],
     ) -> Result<MediaInfo, String> {
-        let loader = self.loader();
+        let loader = self.next_load();
         let pool = loader.pool_for(path, None, &[]);
-        loader.load(path, start_seconds, pool, variants, None, None)
+        loader.load(path, start_seconds, pool, variants, None, None)?.ok_or_else(|| "a later load replaced this one".into())
     }
 
     pub fn load_media(&self, path: &str, start_seconds: Option<f64>) -> Result<(), String> {
@@ -783,7 +785,12 @@ impl Engine {
             shared: self.shared.clone(),
             media: self.player.media_loader(),
             follow_scan: None,
+            turn: None,
         }
+    }
+
+    pub fn next_load(&self) -> ScriptLoader {
+        ScriptLoader { turn: Some(self.shared.load_turn.fetch_add(1, Ordering::Relaxed) + 1), ..self.loader() }
     }
 
     pub fn script_loader(&self, file_id: Option<u32>) -> ScriptLoader {
@@ -804,6 +811,7 @@ impl Engine {
     }
 
     pub fn unload(&self) -> Result<(), String> {
+        self.shared.load_turn.fetch_add(1, Ordering::Relaxed);
         self.clear_estim_audio();
         self.player.stop()?;
         self.shared.set_media_path(None);
@@ -2199,9 +2207,14 @@ pub struct ScriptLoader {
     shared: Arc<Shared>,
     media: bp_player::MediaLoader,
     follow_scan: Option<follow::FollowScan>,
+    turn: Option<u64>,
 }
 
 impl ScriptLoader {
+    pub fn wait_started(&self) -> Result<(), String> {
+        self.media.startup().wait()
+    }
+
     pub fn prepare(&self, path: &str, scripts_path: Option<&str>, folders: &[String]) {
         let pool = scan_pool_with_folders(Path::new(scripts_path.unwrap_or(path)), folders);
         let key = format!("{path:?}:{scripts_path:?}:{folders:?}");
@@ -2229,9 +2242,12 @@ impl ScriptLoader {
         variants: &[(Axis, String)],
         remote: Option<&str>,
         end_seconds: Option<f64>,
-    ) -> Result<MediaInfo, String> {
+    ) -> Result<Option<MediaInfo>, String> {
+        if self.turn.is_some_and(|turn| turn != self.shared.load_turn.load(Ordering::Relaxed)) {
+            return Ok(None);
+        }
         self.load_media_range(path, start_seconds, remote, end_seconds)?;
-        Ok(self.apply(Path::new(path), pool, variants))
+        Ok(Some(self.apply(Path::new(path), pool, variants)))
     }
 
     pub fn load_media(
@@ -3464,6 +3480,27 @@ mod tests {
 
     use super::*;
     use std::fs;
+
+    #[test]
+    fn the_last_file_asked_for_during_the_start_is_the_one_that_plays() {
+        let engine = Engine::new(2, 2, EngineOptions::default()).unwrap();
+        let load = |loader: &ScriptLoader, path: &str| loader.load(path, None, Vec::new(), &[], None, None).unwrap().map(|m| m.path);
+        let playing = || engine.shared.media_path.lock().unwrap().clone();
+        let (a, b) = (engine.next_load(), engine.next_load());
+        thread::scope(|s| {
+            for loader in [&a, &b] {
+                s.spawn(|| loader.wait_started().unwrap());
+            }
+        });
+        assert_eq!(load(&b, "memory://b"), Some("memory://b".into()));
+        assert_eq!(load(&a, "memory://a"), None, "a superseded load took over");
+        assert_eq!(playing().as_deref(), Some("memory://b"));
+
+        let c = engine.next_load();
+        engine.unload().unwrap();
+        assert_eq!(load(&c, "memory://c"), None, "the file opened after it was closed");
+        assert_eq!(playing(), None);
+    }
 
     #[test]
     fn frame_back_picks_the_newest_frame_old_enough() {
