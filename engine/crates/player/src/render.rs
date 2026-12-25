@@ -12,6 +12,8 @@ use crate::gl_context::{GlContext, Gpu};
 use crate::mpv::*;
 use crate::stats::RenderStats;
 use crate::vr::{Headset, VrStatus, VrView};
+#[cfg(windows)]
+use crate::windows::dlss::Draw;
 
 #[derive(Clone, Copy, Debug)]
 pub struct RenderConfig {
@@ -473,7 +475,7 @@ fn run(
             dlss.poll();
         }
         #[cfg(windows)]
-        let enhancement_wake = if wanted(presenting) && !cfg.stamp { dlss.next_wake() } else { None };
+        let enhancement_wake = dlss.next_wake(wanted(presenting) && !cfg.stamp);
         #[cfg(not(windows))]
         let enhancement_wake: Option<Duration> = None;
         let timeout = match (target.busy(), enhancement_wake) {
@@ -532,6 +534,12 @@ fn run(
                             }
                         }
                         mpv.picture_ready.store(true, Ordering::Relaxed);
+                    } else {
+                        #[cfg(windows)]
+                        if dlss.has_worker() {
+                            let _gpu = gpu.section();
+                            dlss.redrawn();
+                        }
                     }
                     if let Some(h) = headset.as_mut().filter(|_| wanted(true)) {
                         skipped_frame = false;
@@ -610,7 +618,7 @@ fn run(
                 #[cfg(windows)]
                 if !on {
                     let _gpu = gpu.section();
-                    dlss.suspend();
+                    dlss.hide();
                 }
                 let resumed = on && !presenting;
                 presenting = on;
@@ -808,11 +816,18 @@ fn render_one(
     #[cfg(target_os = "macos")]
     let redirect = apple.prepare();
     #[cfg(windows)]
-    let redirect = if target.cfg.stamp { None } else { dlss.prepare(target.w, target.h) };
+    let (redirect, ready) = match if target.cfg.stamp { Draw::Target } else { dlss.prepare(target.w, target.h) } {
+        Draw::Target => (None, false),
+        Draw::Input(fbo, w, h) => (Some((fbo, w, h)), false),
+        Draw::Ready => (None, true),
+        Draw::Wait => return,
+    };
+    #[cfg(not(windows))]
+    let ready = false;
     #[cfg(not(any(target_os = "macos", windows)))]
     let redirect: Option<(u32, u32, u32)> = None;
     let (draw_fbo, draw_w, draw_h) = redirect.unwrap_or((target.fbo, target.w, target.h));
-    let r = draw_mpv(ctx, draw_fbo, draw_w, draw_h, 0);
+    let r = if ready { 0 } else { draw_mpv(ctx, draw_fbo, draw_w, draw_h, 0) };
     if r < 0 {
         stats.render_error();
         return;

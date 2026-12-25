@@ -210,6 +210,29 @@ pub fn output_size((width, height): (u32, u32), factor: f64) -> Result<(u32, u32
     Ok(out)
 }
 
+pub fn render_size(output: (u32, u32), factor: f64) -> Option<(u32, u32)> {
+    let share = match dlss_mode(factor)?.0 {
+        "DLAA" => 1.0,
+        "Quality" => 2.0 / 3.0,
+        "Balanced" => 0.58,
+        "Performance" => 0.5,
+        _ => 1.0 / 3.0,
+    };
+    let side = |v: u32| (v as f64 * share).round() as u32;
+    Some((side(output.0), side(output.1)))
+}
+
+pub fn exact_input(size: (u32, u32), factor: f64) -> (u32, u32) {
+    let side = |v: u32| {
+        let mut v = (v & !1).max(2);
+        while v > 2 && render_size((nearest_even(v as f64 * factor), 2), factor).is_none_or(|(w, _)| w != v) {
+            v -= 2;
+        }
+        v
+    };
+    (side(size.0), side(size.1))
+}
+
 #[derive(Clone, Default)]
 pub struct SessionControl(Arc<(Mutex<ControlState>, Condvar)>);
 
@@ -363,6 +386,9 @@ impl Session {
             }
             if setup.model_preset != header.model_preset {
                 return Err(format!("the worker applied model preset {} instead of {}", setup.model_preset, header.model_preset));
+            }
+            if setup.render != header.input {
+                return Err(format!("DLSS renders {}×{} at {}×{}, not at {}×{}", header.output.0, header.output.1, setup.render.0, setup.render.1, header.input.0, header.input.1));
             }
             if setup.render.0 < 64 || setup.render.1 < 64 {
                 return Err(format!("DLSS render size {}×{} is below 64 pixels", setup.render.0, setup.render.1));
@@ -524,6 +550,18 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn a_render_size_other_than_the_input_is_refused_at_once() {
+        let header = VideoHeader::live((66, 64), &DlssOptions::default()).unwrap();
+        let control = SessionControl::new();
+        let error = Session::start_command(ready_worker(&header, "Start-Sleep -Seconds 60"), header, control.clone(), Duration::from_secs(30)).err().unwrap();
+        assert!(error.contains("at 64×64, not at 66×64"), "{error}");
+        let started = Instant::now();
+        control.wait_stopped();
+        assert!(started.elapsed() < Duration::from_secs(5), "worker was not reaped");
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn stalled_frame_reads_and_writes_are_killed_at_deadline() {
         for tail in [
             "Start-Sleep -Seconds 60",
@@ -678,6 +716,20 @@ mod tests {
         assert_eq!(output_size((1280, 720), 3.0), Ok((3840, 2160)));
         assert!(output_size((3840, 2160), 3.0).unwrap_err().contains("boundary"));
         assert!(VideoHeader::live((3840, 2160), &DlssOptions { factor: 3.0, ..DlssOptions::default() }).is_err());
+    }
+
+    #[test]
+    fn render_sizes_match_what_the_worker_answers() {
+        for (factor, output, render) in [
+            (1.0, (1922, 1082), (1922, 1082)),
+            (1.5, (2560, 1440), (1707, 960)), (1.5, (2564, 1442), (1709, 961)), (1.5, (2566, 1444), (1711, 963)),
+            (1.724, (2206, 1242), (1279, 720)), (1.724, (2208, 1244), (1281, 722)), (1.724, (2210, 1246), (1282, 723)),
+            (1.724, (2214, 1248), (1284, 724)), (1.724, (3840, 2160), (2227, 1253)), (1.724, (1080, 1920), (626, 1114)),
+            (2.0, (2562, 1442), (1281, 721)),
+            (3.0, (2560, 1440), (853, 480)), (3.0, (2564, 1442), (855, 481)), (3.0, (1080, 1922), (360, 641)),
+        ] {
+            assert_eq!(render_size(output, factor), Some(render), "{output:?} at {factor}");
+        }
     }
 
     #[test]
