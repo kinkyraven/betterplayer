@@ -1,10 +1,11 @@
-import { useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react'
 import type { Bookmark, Chapter } from 'bp-engine'
 import { nearestBookmark } from '@/lib/bookmarks'
 import { heatGradient } from '@/lib/heatmap'
 import { fmtDuration } from '@/lib/format'
 import { useT } from '@/state/i18n'
 import * as live from '@/state/live'
+import { createPlayhead } from './playhead'
 
 interface Props {
   durationMs: number
@@ -13,6 +14,7 @@ interface Props {
   chapters: Chapter[]
   bookmarks: Bookmark[]
   strip?: string | null
+  hidden?: boolean
   onSeek: (ms: number) => void
 }
 
@@ -20,11 +22,12 @@ const STRIP_FRAMES = 20
 
 const SEEK_THROTTLE_MS = 80
 
-export function Scrubber({ durationMs, heatmap, heatDurationMs, chapters, bookmarks, strip, onSeek }: Props) {
+export function Scrubber({ durationMs, heatmap, heatDurationMs, chapters, bookmarks, strip, hidden = false, onSeek }: Props) {
   const t = useT()
   const ref = useRef<HTMLDivElement>(null)
   const [drag, setDrag] = useState<number | null>(null)
   const dragRef = useRef<number | null>(null)
+  const head = useRef<ReturnType<typeof createPlayhead> | null>(null)
   const [hover, setHover] = useState<number | null>(null)
   const lastSeek = useRef(0)
   const pointerStart = useRef<{ x: number; fraction: number } | null>(null)
@@ -32,13 +35,14 @@ export function Scrubber({ durationMs, heatmap, heatDurationMs, chapters, bookma
   const heat = useMemo(() => heatGradient(heatmap), [heatmap])
   const heatWidth = durationMs > 0 ? Math.min(1, heatDurationMs / durationMs) : 1
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const el = ref.current
     if (!el) return
+    const playhead = createPlayhead(el)
+    head.current = playhead
     let lastSecond = -1
     const write = (l: live.Live) => {
-      const f = dragRef.current ?? (l.durationMs > 0 ? Math.min(1, l.timeMs / l.durationMs) : 0)
-      el.style.setProperty('--p', f.toFixed(5))
+      playhead.move(dragRef.current ?? (l.durationMs > 0 ? Math.min(1, l.timeMs / l.durationMs) : 0))
       const second = Math.round(l.timeMs / 1000)
       if (second !== lastSecond) {
         lastSecond = second
@@ -46,11 +50,18 @@ export function Scrubber({ durationMs, heatmap, heatDurationMs, chapters, bookma
       }
     }
     write(live.get())
-    return live.subscribe(write)
+    const unsubscribe = live.subscribe(write)
+    const size = new ResizeObserver(([entry]) => playhead.resize(entry?.devicePixelContentBoxSize[0]?.inlineSize ?? Infinity))
+    size.observe(el, { box: 'device-pixel-content-box' })
+    return () => {
+      unsubscribe()
+      size.disconnect()
+    }
   }, [])
+  useLayoutEffect(() => head.current?.setHidden(hidden), [hidden])
   useEffect(() => {
     dragRef.current = drag
-    if (drag !== null) ref.current?.style.setProperty('--p', drag.toFixed(5))
+    if (drag !== null) head.current?.move(drag)
   }, [drag])
 
   const fractionAt = (clientX: number, snap = false) => {

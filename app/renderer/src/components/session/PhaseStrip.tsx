@@ -18,7 +18,8 @@ export function PhaseStrip({ phases, totalMs }: { phases: SessionPhase[]; totalM
   live.useLive(
     (l) => {
       const x = totalMs > 0 ? (Math.min(totalMs, sessionElapsedMs(plan, index, l.timeMs)) / totalMs) * W : 0
-      head.current?.setAttribute('transform', `translate(${x.toFixed(1)} 0)`)
+      const to = `translate(${x.toFixed(1)} 0)`
+      if (head.current && head.current.getAttribute('transform') !== to) head.current.setAttribute('transform', to)
     },
     [plan, index, totalMs],
   )

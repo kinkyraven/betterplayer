@@ -150,9 +150,9 @@ export function PlayerScreen() {
             <TrackBar variant="player" overlay={overlay} />
           </TooltipGroup>
           )}
-          {!sheet && !suggesting && <DeviceViz />}
+          {!sheet && !suggesting && <DeviceViz controlsHidden={chrome !== 'shown'} />}
           <SideSheet />
-          <ControlBar overlay={overlay} onHoverChange={setBarHovered} />
+          <ControlBar overlay={overlay} hidden={chrome !== 'shown'} onHoverChange={setBarHovered} />
         </div>
       )}
     </div>

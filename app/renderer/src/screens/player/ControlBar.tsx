@@ -20,7 +20,7 @@ import { SessionStrip } from './SessionStrip'
 import { SpeedMenu } from './SpeedMenu'
 import { VariantMenu, variantGroups } from './VariantMenu'
 
-export function ControlBar({ overlay, onHoverChange }: { overlay: HTMLDivElement | null; onHoverChange: (hovered: boolean) => void }) {
+export function ControlBar({ overlay, hidden, onHoverChange }: { overlay: HTMLDivElement | null; hidden: boolean; onHoverChange: (hovered: boolean) => void }) {
   const t = useT()
   const paused = usePlayer((s) => s.snapshot.paused)
   const ended = usePlayer((s) => s.ended)
@@ -150,7 +150,7 @@ export function ControlBar({ overlay, onHoverChange }: { overlay: HTMLDivElement
           </IconButton>
         </div>
       </div>
-      <Scrubber durationMs={durationMs} heatmap={stroke?.heatmap ?? []} heatDurationMs={stroke?.durationMs ?? 0} chapters={chapters} bookmarks={bookmarks} strip={strip} onSeek={(ms) => seek(ms / 1000)} />
+      <Scrubber durationMs={durationMs} heatmap={stroke?.heatmap ?? []} heatDurationMs={stroke?.durationMs ?? 0} chapters={chapters} bookmarks={bookmarks} strip={strip} hidden={hidden} onSeek={(ms) => seek(ms / 1000)} />
     </TooltipGroup>
   )
 }
