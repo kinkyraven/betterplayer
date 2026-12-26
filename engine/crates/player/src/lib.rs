@@ -848,6 +848,15 @@ impl Player {
         self.frames.set_tap(tap);
     }
 
+    pub fn redraw(&self) -> impl Fn() + Send + Sync + use<> {
+        let tx = self.tx.clone();
+        move || {
+            if let Some(tx) = &tx {
+                let _ = tx.send(Msg::Redraw);
+            }
+        }
+    }
+
     pub fn acquire_wait(&self, timeout: Duration) -> Option<Acquired> {
         let a = self.frames.acquire_wait(timeout)?;
         self.stats.acquired(a.waited);

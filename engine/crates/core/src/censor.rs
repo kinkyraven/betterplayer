@@ -58,6 +58,7 @@ struct Inner {
 
 #[derive(Clone, Copy)]
 pub(crate) struct Held {
+    class: &'static str,
     rect: Rect,
     seen: Instant,
 }
@@ -65,11 +66,15 @@ pub(crate) struct Held {
 pub struct Censor {
     inner: Arc<Inner>,
     models: CensorModels,
+    redraw: Redraw,
     thread: Option<JoinHandle<()>>,
 }
 
+type Redraw = Arc<dyn Fn() + Send + Sync>;
+
 impl Censor {
-    pub fn start(models: CensorModels, kinds: Vec<Kind>) -> Censor {
+    pub fn start(models: CensorModels, kinds: Vec<Kind>, redraw: impl Fn() + Send + Sync + 'static) -> Censor {
+        let redraw: Redraw = Arc::new(redraw);
         let inner = Arc::new(Inner {
             slot: Mutex::new(Slot { load: Some(models.clone()), kinds, ..Slot::default() }),
             ready: Condvar::new(),
@@ -77,10 +82,10 @@ impl Censor {
             width: AtomicUsize::new(0),
         });
         let thread = {
-            let inner = inner.clone();
-            std::thread::Builder::new().name("bp-censor".into()).spawn(move || run(&inner)).ok()
+            let (inner, redraw) = (inner.clone(), redraw.clone());
+            std::thread::Builder::new().name("bp-censor".into()).spawn(move || run(&inner, &redraw)).ok()
         };
-        Censor { inner, models, thread }
+        Censor { inner, models, redraw, thread }
     }
 
     pub fn set_models(&mut self, models: CensorModels) {
@@ -95,7 +100,10 @@ impl Censor {
     }
 
     pub fn set_kinds(&self, kinds: Vec<Kind>) {
-        self.inner.slot.lock().unwrap().kinds = kinds;
+        let moved = std::mem::replace(&mut self.inner.slot.lock().unwrap().kinds, kinds.clone()) != kinds;
+        if moved && self.inner.width.load(Ordering::Relaxed) != 0 {
+            (self.redraw)();
+        }
     }
 
     pub fn tap(&self, bgra: bool) -> FrameTap {
@@ -163,6 +171,7 @@ fn iou(a: &Rect, b: &Rect) -> f64 {
 
 pub(crate) fn follow(dets: &[Detection], kinds: &[Kind], held: &mut Vec<Held>, now: Instant) -> Vec<Rect> {
     let mut next: Vec<Held> = Vec::new();
+    held.retain(|h| kinds.iter().any(|k| k.matches(h.class)));
     let mut matched = vec![false; held.len()];
     for d in dets.iter().filter(|d| kinds.iter().any(|k| k.matches(d.class))) {
         let prev = held.iter().position(|h| iou(&h.rect, &d.rect) >= MATCH_IOU);
@@ -170,7 +179,7 @@ pub(crate) fn follow(dets: &[Detection], kinds: &[Kind], held: &mut Vec<Held>, n
             if let Some(i) = prev {
                 matched[i] = true;
             }
-            next.push(Held { rect: d.rect, seen: now });
+            next.push(Held { class: d.class, rect: d.rect, seen: now });
         }
     }
     for (h, m) in held.iter().zip(matched) {
@@ -182,7 +191,7 @@ pub(crate) fn follow(dets: &[Detection], kinds: &[Kind], held: &mut Vec<Held>, n
     held.iter().map(|h| h.rect).collect()
 }
 
-fn run(inner: &Inner) {
+fn run(inner: &Inner, redraw: &Redraw) {
     let mut detector: Option<Detector> = None;
     let mut skin: Option<Skin> = None;
     let mut held: Vec<Held> = Vec::new();
@@ -218,6 +227,8 @@ fn run(inner: &Inner) {
                     detector = Some(d);
                     run.status = CensorStatus::Ready;
                     inner.width.store(width, Ordering::Relaxed);
+                    drop(run);
+                    redraw();
                 }
                 Err(e) => run.status = CensorStatus::Error(e),
             }
@@ -288,6 +299,63 @@ mod tests {
         assert_eq!(follow(&[], &kinds, &mut held, ms(200)).len(), 1, "lost: stays");
         assert!(follow(&[], &kinds, &mut held, ms(400)).is_empty(), "gone after the hold");
         assert!(follow(&[det("FACE", 0.9, 0.1)], &kinds, &mut held, ms(500)).is_empty(), "not a kind asked for");
+    }
+
+    #[test]
+    fn a_kind_no_longer_picked_is_not_held() {
+        let mut held = Vec::new();
+        let t = Instant::now();
+        let dets = [det("FACE", 0.9, 0.1), det("MALE_GENITALIA_EXPOSED", 0.9, 0.6)];
+        assert_eq!(follow(&dets, &[Kind::Faces, Kind::Genitals], &mut held, t).len(), 2);
+        let left = follow(&dets, &[Kind::Genitals], &mut held, t);
+        assert_eq!(left.iter().map(|r| r.x).collect::<Vec<_>>(), [0.6]);
+    }
+
+    fn models(path: PathBuf) -> CensorModels {
+        let (width, height) = (320, 320);
+        let classes: Vec<String> = (0..18).map(|n| format!("CLASS_{n}")).collect();
+        CensorModels { detector: Arc::new(ModelSpec::new("test", &classes, vec![Variant { width, height, path }])), skin: None, cache_dir: None }
+    }
+
+    #[test]
+    fn changed_kinds_redraw_the_picture_once_the_models_can_run_on_it() {
+        let redraws = Arc::new(AtomicUsize::new(0));
+        let seen = redraws.clone();
+        let censor = Censor::start(models("missing.onnx".into()), vec![Kind::Faces], move || _ = seen.fetch_add(1, Ordering::Relaxed));
+        while censor.run(0).status == CensorStatus::Loading {
+            std::thread::yield_now();
+        }
+        censor.set_kinds(vec![Kind::Genitals]);
+        assert_eq!(redraws.load(Ordering::Relaxed), 0, "no models: a redraw is wasted");
+        censor.inner.width.store(320, Ordering::Relaxed);
+        censor.set_kinds(vec![Kind::Genitals]);
+        assert_eq!(redraws.load(Ordering::Relaxed), 0, "the same kinds");
+        censor.set_kinds(vec![Kind::Faces]);
+        assert_eq!(redraws.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn a_paused_picture_is_run_on() {
+        let Ok(model) = std::env::var("BP_DETECTOR") else { return };
+        let wait = |what: &str, done: &dyn Fn() -> bool| {
+            let t = Instant::now();
+            while !done() {
+                assert!(t.elapsed().as_secs() < 10, "{what}");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        };
+        let mut options = crate::EngineOptions::default();
+        options.player.mpv_options = vec![("audio".into(), "no".into()), ("pause".into(), "yes".into())];
+        let engine = crate::Engine::new(320, 180, options).unwrap();
+        engine.player.load(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../app/main/src/library/servers/fixtures/preview.mp4"), None).unwrap();
+        wait("no picture", &|| engine.player.acquire().is_some());
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let runs = || engine.censor_run(0).map_or(0, |r| r.runs);
+        engine.set_censor(Some((models(model.into()), vec![Kind::Faces])));
+        wait("not run on the paused picture", &|| runs() > 0);
+        let before = runs();
+        engine.set_censor(Some((models(std::env::var("BP_DETECTOR").unwrap().into()), vec![Kind::Genitals])));
+        wait("not run again for other kinds", &|| runs() > before);
     }
 
     #[test]

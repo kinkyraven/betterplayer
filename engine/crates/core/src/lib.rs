@@ -1315,7 +1315,7 @@ impl Engine {
                 c.set_kinds(kinds);
             }
             (Some((models, kinds)), None) => {
-                let c = censor::Censor::start(models, kinds);
+                let c = censor::Censor::start(models, kinds, self.player.redraw());
                 self.player.set_frame_tap(Some(c.tap(self.player.bgra())));
                 *current = Some(c);
             }

@@ -25,7 +25,6 @@ pub struct RenderConfig {
 
 pub enum Msg {
     Update(Instant),
-    #[cfg(any(target_os = "macos", windows))]
     Redraw,
     Resize(u32, u32, Option<External>, Option<Half>, Arc<ResizeReply>),
     Presenting(bool),
@@ -680,7 +679,6 @@ fn run(
                     );
                 }
             }
-            #[cfg(any(target_os = "macos", windows))]
             Some(Msg::Redraw) => {
                 if let Some(h) = headset.as_mut() {
                     if wanted(true) && h.draw_video(ctx, source(), presenting) && presenting && feed(h, ctx, &mut target, &frames, &stats) {
