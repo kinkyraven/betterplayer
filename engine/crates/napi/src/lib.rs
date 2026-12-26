@@ -1113,6 +1113,13 @@ pub struct Engine {
     buffers: Vec<Uint8Array>,
 }
 
+#[napi(object)]
+pub struct SharedFrames {
+    pub set: u32,
+    pub handles: Vec<Buffer>,
+    pub adapter: Option<String>,
+}
+
 fn parse_half(half: Option<String>) -> Result<Option<bp_player::Half>> {
     use bp_player::Half;
     Ok(match half.as_deref() {
@@ -2844,6 +2851,18 @@ impl Engine {
             .map_err(err)?;
         self.buffers = buffers;
         Ok(())
+    }
+
+    #[napi]
+    pub fn resize_shared(&mut self, width: u32, height: u32, half: Option<String>) -> Result<SharedFrames> {
+        let slots = self.inner.player.resize_shared(width, height, parse_half(half)?).map_err(err)?;
+        self.buffers = Vec::new();
+        Ok(SharedFrames { set: slots.set, handles: slots.handles.iter().map(|h| (*h as u64).to_le_bytes().to_vec().into()).collect(), adapter: slots.adapter })
+    }
+
+    #[napi]
+    pub fn release_frame(&self, set: u32, index: u32) {
+        self.inner.player.release_frame(set, index as usize);
     }
 
     #[napi]

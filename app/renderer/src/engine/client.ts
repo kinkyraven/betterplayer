@@ -4,6 +4,7 @@ import { defaultDlss, type DlssSettings, type FrameGenOverride, type UpscalingSe
 import { isFree, useAccount } from '@/state/account'
 import type { ModelInfo } from '@shared/tracking'
 import type { DetectorFiles, ModelVariant } from 'bp-engine'
+import { SharedFrames, canImport } from './shared'
 
 type EngineModule = typeof import('bp-engine')
 
@@ -62,6 +63,11 @@ const MAX_OUTPUT_DIMENSION = 8192
 export let width = 0
 export let height = 0
 export let frames: Uint8Array[] = []
+let shared: SharedFrames | null = null
+let gl: WebGL2RenderingContext | null = null
+let shareable = false
+const SETTLE_MS = 300
+let unsettledAt = 0
 export let drawnWidth = 0
 export let drawnHeight = 0
 export let half: Half | null = null
@@ -106,7 +112,7 @@ const BUFFER_CACHE_BYTES = 128 * 1024 * 1024
 const bufferSets = new Map<string, Uint8Array[]>()
 
 let slot = { cssWidth: 0, cssHeight: 0 }
-let fit: { projection: Projection; videoWidth: number; videoHeight: number; whole: boolean } | null = null
+let fit: { projection: Projection; videoWidth: number; videoHeight: number; whole: boolean; pixels: boolean } | null = null
 
 function buffersFor(w: number, h: number): Uint8Array[] {
   const key = `${w}x${h}`
@@ -147,6 +153,9 @@ export function createEngine() {
     },
   })
   enhanceCapabilities = engine.enhanceCapabilities()
+  if (navigator.platform === 'Win32' && typeof engine.resizeShared === 'function' && canImport()) {
+    void engine.started().then((up) => (shareable = up), () => {})
+  }
   setInterval(() => {
     for (const line of engine.takeLog()) console.debug(`mpv: ${line}`)
   }, 1000)
@@ -188,7 +197,7 @@ export function applyEnhance(upscaling: UpscalingSettings, override?: FrameGenOv
   const on = upscaling.upscaler !== 'off'
   if (on !== upscalerOn) {
     upscalerOn = on
-    if (fit) resize(slot.cssWidth, slot.cssHeight, fit.projection, fit.videoWidth, fit.videoHeight, fit.whole)
+    if (fit) resize(slot.cssWidth, slot.cssHeight, fit.projection, fit.videoWidth, fit.videoHeight, fit.whole, fit.pixels)
   }
 }
 
@@ -201,28 +210,102 @@ export function frameFit(drawn: [number, number], projection: Projection, whole:
   return { size: [w, h], half, drawn: across ? [w * 2, h] : [w, h * 2] }
 }
 
-export function resize(cssWidth: number, cssHeight: number, projection: Projection, videoWidth: number, videoHeight: number, whole: boolean) {
+export function shareWith(context: WebGL2RenderingContext) {
+  gl = context
+}
+
+export function dropShared() {
+  shared?.close()
+  shared = null
+}
+
+function sharing(pixels: boolean): boolean {
+  if (pixels) unsettledAt = performance.now()
+  return !pixels && shareable && gl !== null && !gl.isContextLost() && performance.now() - unsettledAt >= SETTLE_MS
+}
+
+export const routed = (pixels: boolean) => (shared !== null || frames.length > 0) && sharing(pixels) === (shared !== null)
+
+function openShared(w: number, h: number, half: Half | null): SharedFrames | null {
+  try {
+    return SharedFrames.open(gl!, engine, w, h, half)
+  } catch (error) {
+    stopSharing(error)
+    return null
+  }
+}
+
+function stopSharing(error: unknown) {
+  shareable = false
+  console.warn(`Frames go through memory from now on: ${error instanceof Error ? error.message : String(error)}`)
+}
+
+function attach(w: number, h: number, half: Half | null, pixels: boolean) {
+  const share = sharing(pixels)
+  const next = share ? openShared(w, h, half) : null
+  if (share) {
+    dropShared()
+    frames = []
+  }
+  if (!next) {
+    const buffers = buffersFor(w, h)
+    engine.resize(w, h, buffers, half)
+    dropShared()
+    frames = buffers
+    return
+  }
+  shared = next
+  bufferSets.clear()
+}
+
+export function resize(cssWidth: number, cssHeight: number, projection: Projection, videoWidth: number, videoHeight: number, whole: boolean, pixels: boolean) {
   slot = { cssWidth, cssHeight }
-  fit = { projection, videoWidth, videoHeight, whole }
+  fit = { projection, videoWidth, videoHeight, whole, pixels }
   const next = frameFit(outputSize(cssWidth, cssHeight, projection, videoWidth, videoHeight), projection, whole)
   const [w, h] = next.size
-  if (w === width && h === height && next.half === half) return
-  const buffers = buffersFor(w, h)
-  engine.resize(w, h, buffers, next.half)
+  if (w !== width || h !== height) unsettledAt = performance.now()
+  else if (next.half === half && routed(pixels)) return
+  attach(w, h, next.half, pixels)
   width = w
   height = h
-  frames = buffers
   half = next.half
   ;[drawnWidth, drawnHeight] = next.drawn
 }
 
+export function route(pixels: boolean) {
+  if (!routed(pixels)) attach(width, height, half, pixels)
+}
+
 export function warm(projection: Projection, videoWidth: number, videoHeight: number) {
-  if (slot.cssWidth === 0 || videoWidth === 0 || videoHeight === 0) return
+  if (shared || slot.cssWidth === 0 || videoWidth === 0 || videoHeight === 0) return
   const [w, h] = frameFit(outputSize(slot.cssWidth, slot.cssHeight, projection, videoWidth, videoHeight), projection, fit?.whole ?? true).size
   buffersFor(w, h)
 }
 
-export function acquireFrame(): Uint8Array | null {
+export interface SharedFrame {
+  copy: (w: number, h: number) => boolean
+  drop: () => void
+}
+
+export function acquireFrame(): Uint8Array | SharedFrame | null {
+  shared?.poll()
   const index = engine.acquire()
-  return index >= 0 ? (frames[index] ?? null) : null
+  if (index < 0) return null
+  const from = shared
+  if (!from) return frames[index] ?? null
+  return {
+    copy: (w, h) => {
+      try {
+        if (w === from.width && h === from.height) {
+          from.copy(index)
+          return true
+        }
+      } catch (error) {
+        if (!gl!.isContextLost()) stopSharing(error)
+      }
+      from.release(index)
+      return false
+    },
+    drop: () => from.release(index),
+  }
 }

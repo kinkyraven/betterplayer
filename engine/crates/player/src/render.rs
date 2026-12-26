@@ -7,12 +7,13 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use crate::frames::{External, Frames, frame_len};
+use crate::frames::{Frames, Made, Slots, frame_len};
 use crate::gl_context::{GlContext, Gpu};
 use crate::mpv::*;
 use crate::startup::{Starting, Startup};
 use crate::stats::RenderStats;
 use crate::vr::{Headset, VrStatus, VrView};
+use crate::SharedSlots;
 #[cfg(windows)]
 use crate::windows::dlss::Draw;
 
@@ -26,7 +27,7 @@ pub struct RenderConfig {
 pub enum Msg {
     Update(Instant),
     Redraw,
-    Resize(u32, u32, Option<External>, Option<Half>, Arc<ResizeReply>),
+    Resize(u32, u32, Slots, Option<Half>, Arc<ResizeReply>),
     Presenting(bool),
     PictureBack,
     Wanted(Instant),
@@ -62,18 +63,18 @@ impl Half {
 
 #[derive(Default)]
 pub struct ResizeReply {
-    result: Mutex<Option<Result<(), String>>>,
+    result: Mutex<Option<Result<SharedSlots, String>>>,
     ready: Condvar,
 }
 
 impl ResizeReply {
-    pub fn wait(&self, timeout: Duration) -> Result<(), String> {
+    pub fn wait(&self, timeout: Duration) -> Result<SharedSlots, String> {
         let result = self.result.lock().unwrap();
         let (mut result, _) = self.ready.wait_timeout_while(result, timeout, |r| r.is_none()).unwrap();
         result.get_or_insert_with(|| Err("resize timed out".into())).clone()
     }
 
-    fn finish(&self, apply: impl FnOnce() -> Result<(), String>) -> bool {
+    fn finish(&self, apply: impl FnOnce() -> Result<SharedSlots, String>) -> bool {
         let mut result = self.result.lock().unwrap();
         if result.is_some() { return false; }
         let applied = apply();
@@ -144,12 +145,12 @@ unsafe extern "C" fn get_proc(ctx: *mut c_void, name: *const c_char) -> *mut c_v
 enum Source {
     Video(Option<f64>),
     #[cfg_attr(not(windows), allow(dead_code))]
-    Generated(Instant),
+    Generated(Made),
 }
 
 #[derive(Clone, Copy)]
 struct Inflight {
-    pbo: usize,
+    into: usize,
     fence: gl::types::GLsync,
     issued: Instant,
     render_ms: f32,
@@ -167,17 +168,21 @@ struct Target {
     pbos: [u32; 2],
     cur: usize,
     inflight: VecDeque<Inflight>,
+    #[cfg(windows)]
+    shared: Option<crate::windows::shared::SharedFrames>,
+    owed: Option<(Source, f32)>,
     gpu: Gpu,
 }
 
 struct Done {
+    slot: usize,
     t0: Instant,
     render_ms: f32,
     source: Source,
 }
 
 impl Target {
-    fn new(fw: u32, fh: u32, half: Option<Half>, cfg: RenderConfig, gpu: Gpu) -> Result<Target, String> {
+    fn new(fw: u32, fh: u32, half: Option<Half>, pixels: bool, cfg: RenderConfig, gpu: Gpu) -> Result<Target, String> {
         let _gpu = gpu.section();
         let len = frame_len(fw, fh)?;
         let ((w, h), (rx, ry)) = Half::layout(half, fw, fh);
@@ -208,7 +213,7 @@ impl Target {
             }
         }
         let mut pbos = [0u32; 2];
-        if cfg.async_readback {
+        if cfg.async_readback && pixels {
             unsafe {
                 gl::GenBuffers(2, pbos.as_mut_ptr());
                 for p in pbos {
@@ -218,11 +223,45 @@ impl Target {
                 gl::BindBuffer(gl::PIXEL_PACK_BUFFER, 0);
             }
         }
-        let target = Target { fbo, tex, w, h, read: (rx, ry, fw, fh), len, cfg, pbos, cur: 0, inflight: VecDeque::with_capacity(2), gpu };
+        let target = Target {
+            fbo, tex, w, h, read: (rx, ry, fw, fh), len, cfg, pbos, cur: 0, inflight: VecDeque::with_capacity(2),
+            #[cfg(windows)]
+            shared: None,
+            owed: None,
+            gpu,
+        };
         if let Some(e) = take_gl_error() {
             return Err(format!("framebuffer allocation: GL error 0x{e:x}"));
         }
         Ok(target)
+    }
+
+    #[cfg(windows)]
+    fn share(&mut self, device: &windows::Win32::Graphics::Direct3D11::ID3D11Device) -> Result<SharedSlots, String> {
+        let _gpu = self.gpu.section();
+        let shared = crate::windows::shared::SharedFrames::new(self.gpu, device, (self.read.2, self.read.3))?;
+        let drawn = unsafe {
+            let fence = gl::FenceSync(gl::SYNC_GPU_COMMANDS_COMPLETE, 0);
+            gl::Flush();
+            let r = wait_for_gpu(|| gl::ClientWaitSync(fence, 0, 0), Duration::from_nanos(WAIT_NS));
+            gl::DeleteSync(fence);
+            r == gl::ALREADY_SIGNALED || r == gl::CONDITION_SATISFIED
+        };
+        match take_gl_error() {
+            Some(e) => return Err(format!("shared frames: GL error 0x{e:x}")),
+            None if !drawn => return Err("shared frames: the GPU did not answer".into()),
+            None => {}
+        }
+        let slots = SharedSlots { set: 0, handles: shared.handles(), adapter: crate::windows::shared::adapter(device) };
+        self.shared = Some(shared);
+        Ok(slots)
+    }
+
+    fn sharing(&self) -> bool {
+        #[cfg(windows)]
+        return self.shared.is_some();
+        #[cfg(not(windows))]
+        false
     }
 
     fn format(&self) -> (u32, u32) {
@@ -239,8 +278,46 @@ impl Target {
         !self.inflight.is_empty()
     }
 
+    fn room(&self, frames: &Frames) -> bool {
+        self.inflight.len() < 2 && (!self.sharing() || self.owed.is_none() && frames.has_free())
+    }
+
+    #[cfg(windows)]
+    fn copy_out(&mut self, frames: &Frames, stats: &RenderStats, render_ms: f32, source: Source) {
+        let Some(shared) = &self.shared else { return };
+        let Some(into) = frames.claim() else {
+            self.owed = Some((source, render_ms));
+            return;
+        };
+        self.owed = None;
+        shared.draw(self.fbo, (self.read.0, self.read.1), into);
+        if !self.fence(stats, into, render_ms, source) {
+            frames.give_back(into);
+        }
+    }
+
+    fn fence(&mut self, stats: &RenderStats, into: usize, render_ms: f32, source: Source) -> bool {
+        if let Some(e) = take_gl_error() {
+            stats.gl_error(e);
+            return false;
+        }
+        let fence = unsafe { gl::FenceSync(gl::SYNC_GPU_COMMANDS_COMPLETE, 0) };
+        if fence.is_null() {
+            stats.gl_error(take_gl_error().unwrap_or(gl::INVALID_OPERATION));
+            return false;
+        }
+        unsafe { gl::Flush() };
+        self.inflight.push_back(Inflight { into, fence, issued: Instant::now(), render_ms, source });
+        true
+    }
+
     fn readback(&mut self, ctx: *mut mpv_render_context, frames: &Frames, stats: &RenderStats, render_ms: f32, source: Source) -> Option<Done> {
         let _gpu = self.gpu.section();
+        #[cfg(windows)]
+        if self.sharing() {
+            self.copy_out(frames, stats, render_ms, source);
+            return None;
+        }
         let (fmt, ty) = self.format();
         let (rx, ry, rw, rh) = self.read;
         unsafe {
@@ -252,19 +329,20 @@ impl Target {
         }
         if !self.cfg.async_readback {
             let t0 = Instant::now();
-            let slot = frames.writing();
+            let slot = frames.claim()?;
             unsafe {
                 gl::BindBuffer(gl::PIXEL_PACK_BUFFER, 0);
-                gl::ReadPixels(rx as i32, ry as i32, rw as i32, rh as i32, fmt, ty, slot.as_ptr() as *mut c_void);
+                gl::ReadPixels(rx as i32, ry as i32, rw as i32, rh as i32, fmt, ty, frames.slot(slot).as_ptr() as *mut c_void);
                 gl::BindFramebuffer(gl::READ_FRAMEBUFFER, 0);
             }
             if let Some(e) = take_gl_error() {
                 stats.gl_error(e);
+                frames.give_back(slot);
                 return None;
             }
-            return Some(Done { t0, render_ms, source });
+            return Some(Done { slot, t0, render_ms, source });
         }
-        if self.inflight.iter().any(|f| f.pbo == self.cur) {
+        if self.inflight.iter().any(|f| f.into == self.cur) {
             self.poll(ctx, frames, stats, true);
         }
         unsafe {
@@ -272,23 +350,19 @@ impl Target {
             gl::ReadPixels(rx as i32, ry as i32, rw as i32, rh as i32, fmt, ty, ptr::null_mut());
             gl::BindFramebuffer(gl::READ_FRAMEBUFFER, 0);
             gl::BindBuffer(gl::PIXEL_PACK_BUFFER, 0);
-            if let Some(e) = take_gl_error() {
-                stats.gl_error(e);
-                return None;
-            }
-            let fence = gl::FenceSync(gl::SYNC_GPU_COMMANDS_COMPLETE, 0);
-            if fence.is_null() {
-                stats.gl_error(take_gl_error().unwrap_or(gl::INVALID_OPERATION));
-                return None;
-            }
-            gl::Flush();
-            self.inflight.push_back(Inflight { pbo: self.cur, fence, issued: Instant::now(), render_ms, source });
         }
-        self.cur = 1 - self.cur;
+        if self.fence(stats, self.cur, render_ms, source) {
+            self.cur = 1 - self.cur;
+        }
         None
     }
 
     fn poll(&mut self, ctx: *mut mpv_render_context, frames: &Frames, stats: &RenderStats, wait: bool) {
+        #[cfg(windows)]
+        if let Some((source, render_ms)) = self.owed.filter(|_| frames.has_free()) {
+            let _gpu = self.gpu.section();
+            self.copy_out(frames, stats, render_ms, source);
+        }
         if self.inflight.is_empty() {
             return;
         }
@@ -304,15 +378,17 @@ impl Target {
                 break;
             }
             unsafe {
-                if done {
-                    gl::BindBuffer(gl::PIXEL_PACK_BUFFER, self.pbos[f.pbo]);
+                if done && self.sharing() {
+                    deliver(ctx, frames, stats, f.into, f.source, f.render_ms, f.issued);
+                } else if done {
+                    gl::BindBuffer(gl::PIXEL_PACK_BUFFER, self.pbos[f.into]);
                     let p = gl::MapBufferRange(gl::PIXEL_PACK_BUFFER, 0, self.len as isize, gl::MAP_READ_BIT) as *const u8;
-                    if !p.is_null() {
-                        let slot = frames.writing();
-                        ptr::copy_nonoverlapping(p, slot.as_ptr(), self.len);
+                    if let Some(slot) = (!p.is_null()).then(|| frames.claim()).flatten() {
+                        ptr::copy_nonoverlapping(p, frames.slot(slot).as_ptr(), self.len);
                         if gl::UnmapBuffer(gl::PIXEL_PACK_BUFFER) == gl::TRUE {
-                            deliver(ctx, frames, stats, f.source, f.render_ms, f.issued);
+                            deliver(ctx, frames, stats, slot, f.source, f.render_ms, f.issued);
                         } else {
+                            frames.give_back(slot);
                             stats.gl_error(take_gl_error().unwrap_or(gl::INVALID_OPERATION));
                         }
                     } else {
@@ -320,6 +396,9 @@ impl Target {
                     }
                     gl::BindBuffer(gl::PIXEL_PACK_BUFFER, 0);
                 } else {
+                    if self.sharing() {
+                        frames.give_back(f.into);
+                    }
                     stats.gl_error(take_gl_error().unwrap_or(r));
                 }
                 gl::DeleteSync(f.fence);
@@ -336,7 +415,7 @@ impl Drop for Target {
             for f in &self.inflight {
                 gl::DeleteSync(f.fence);
             }
-            if self.cfg.async_readback {
+            if self.pbos != [0; 2] {
                 gl::DeleteBuffers(2, self.pbos.as_ptr());
             }
             gl::DeleteFramebuffers(1, &self.fbo);
@@ -460,7 +539,7 @@ fn run(
     started(gl.describe());
     let target = starting.ready(|half| {
         let (w, h) = frames.size();
-        Target::new(w, h, half, cfg, gpu)
+        Target::new(w, h, half, true, cfg, gpu)
     });
     let Some(mut target) = target else {
         unsafe { mpv_render_context_free(ctx) };
@@ -488,7 +567,7 @@ fn run(
         let enhancement_wake = dlss.next_wake(wanted(presenting) && !cfg.stamp);
         #[cfg(not(windows))]
         let enhancement_wake: Option<Duration> = None;
-        let timeout = match (target.busy(), enhancement_wake) {
+        let timeout = match (target.busy() || target.owed.is_some(), enhancement_wake) {
             (true, Some(delay)) => Some(POLL.min(delay)),
             (true, None) => Some(POLL),
             (false, delay) => delay,
@@ -632,6 +711,9 @@ fn run(
                 }
                 let resumed = on && !presenting;
                 presenting = on;
+                if !on {
+                    target.owed = None;
+                }
                 if let Some(h) = headset.as_mut().filter(|_| resumed && wanted(on)) {
                     if h.draw_video(ctx, source(), true) && feed(h, ctx, &mut target, &frames, &stats) {
                         pace.copied(None);
@@ -652,14 +734,20 @@ fn run(
                     );
                 }
             }
-            Some(Msg::Resize(w, h, external, half, done)) => {
-                let next = Target::new(w, h, half, cfg, gpu);
+            Some(Msg::Resize(w, h, slots, half, done)) => {
+                let next = match slots {
+                    Slots::Memory(_) => Target::new(w, h, half, true, cfg, gpu).map(|t| (t, SharedSlots::default())),
+                    #[cfg(windows)]
+                    Slots::Shared => Target::new(w, h, half, false, cfg, gpu).and_then(|mut t| t.share(gl.angle().d3d11()).map(|shared| (t, shared))),
+                    #[cfg(not(windows))]
+                    Slots::Shared => Err("frames are shared on Windows only".into()),
+                };
                 let mut old = None;
                 let applied = done.finish(|| {
-                    let next = next?;
-                    frames.reset(w, h, external);
+                    let (next, shared) = next?;
+                    frames.reset(w, h, slots);
                     old = Some(std::mem::replace(&mut target, next));
-                    Ok(())
+                    Ok(shared)
                 });
                 drop(old);
                 if !applied { continue; }
@@ -857,6 +945,7 @@ fn render_one(
         unsafe { mpv_render_context_report_swap(ctx); }
         return;
     }
+    target.owed = None;
     if let Some(e) = take_gl_error() {
         stats.gl_error(e);
         return;
@@ -876,14 +965,14 @@ fn render_one(
 
 fn publish(ctx: *mut mpv_render_context, frames: &Frames, stats: &RenderStats, done: Option<Done>) {
     if let Some(d) = done {
-        deliver(ctx, frames, stats, d.source, d.render_ms, d.t0);
+        deliver(ctx, frames, stats, d.slot, d.source, d.render_ms, d.t0);
     }
 }
 
-fn deliver(ctx: *mut mpv_render_context, frames: &Frames, stats: &RenderStats, source: Source, render_ms: f32, copied: Instant) {
+fn deliver(ctx: *mut mpv_render_context, frames: &Frames, stats: &RenderStats, slot: usize, source: Source, render_ms: f32, copied: Instant) {
     match source {
-        Source::Video(pts) => frames.publish(pts),
-        Source::Generated(moment) => frames.queue(moment),
+        Source::Video(pts) => frames.publish(slot, pts),
+        Source::Generated(made) => frames.queue(slot, made),
     }
     unsafe { mpv_render_context_report_swap(ctx) };
     stats.record(render_ms, ms(copied.elapsed()), frames.dropped());
@@ -891,15 +980,15 @@ fn deliver(ctx: *mut mpv_render_context, frames: &Frames, stats: &RenderStats, s
 
 #[cfg(windows)]
 fn generated(ctx: *mut mpv_render_context, target: &mut Target, frames: &Frames, stats: &RenderStats, generate: &mut crate::windows::framegen::FrameGen) {
-    while generate.ready() && target.inflight.len() < 2 {
+    while generate.ready() && target.room(frames) {
         let t0 = Instant::now();
         let gpu = target.gpu.section();
-        let Some(moment) = generate.draw(target.fbo, target.read) else { continue };
+        let Some(made) = generate.draw(target.fbo, target.read) else { continue };
         if let Some(e) = take_gl_error() {
             stats.gl_error(e);
             return;
         }
-        let done = target.readback(ctx, frames, stats, ms(t0.elapsed()), Source::Generated(moment));
+        let done = target.readback(ctx, frames, stats, ms(t0.elapsed()), Source::Generated(made));
         drop(gpu);
         publish(ctx, frames, stats, done);
     }
@@ -910,7 +999,7 @@ fn feed(h: &mut Headset, ctx: *mut mpv_render_context, target: &mut Target, fram
         return true;
     }
     target.poll(ctx, frames, stats, false);
-    if target.inflight.iter().any(|f| f.pbo == target.cur) {
+    if !target.room(frames) {
         return false;
     }
     let t0 = Instant::now();
@@ -1044,15 +1133,16 @@ mod tests {
         let reply = ResizeReply::default();
         assert!(reply.wait(Duration::ZERO).is_err());
         let touched = Cell::new(false);
-        assert!(!reply.finish(|| { touched.set(true); Ok(()) }));
+        assert!(!reply.finish(|| { touched.set(true); Ok(SharedSlots::default()) }));
         assert!(!touched.get());
     }
 
     #[test]
     fn committed_resize_wins_over_timeout_and_errors_are_returned() {
         let reply = ResizeReply::default();
-        assert!(reply.finish(|| Ok(())));
-        assert_eq!(reply.wait(Duration::ZERO), Ok(()));
+        let slots = SharedSlots { handles: vec![4], ..Default::default() };
+        assert!(reply.finish(|| Ok(slots.clone())));
+        assert_eq!(reply.wait(Duration::ZERO), Ok(slots));
         let reply = ResizeReply::default();
         assert!(!reply.finish(|| Err("allocation failed".into())));
         assert_eq!(reply.wait(Duration::ZERO), Err("allocation failed".into()));
@@ -1112,12 +1202,15 @@ mod tests {
                     fbo: 1, tex: 2, w: 2, h: 2, read: (0, 0, 2, 2), len: 16,
                     cfg: RenderConfig { bgra: false, async_readback, stamp: false },
                     pbos: [3, 4], cur: 0, inflight: VecDeque::new(), gpu: Gpu::none(),
+                    #[cfg(windows)]
+                    shared: None,
+                    owed: None,
                 };
                 if fault <= 1 {
                     target.readback(ptr::null_mut(), &frames, &stats, 0.0, Source::Video(None));
                 } else {
                     target.inflight.push_back(Inflight {
-                        pbo: 0, fence: ptr::null_mut(),
+                        into: 0, fence: ptr::null_mut(),
                         issued: Instant::now() - Duration::from_secs(1), render_ms: 0.0, source: Source::Video(None),
                     });
                     target.poll(ptr::null_mut(), &frames, &stats, false);

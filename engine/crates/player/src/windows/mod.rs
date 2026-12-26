@@ -7,6 +7,7 @@ pub mod fruc;
 pub mod portals;
 pub mod probe;
 mod share;
+pub mod shared;
 pub mod vr;
 
 use std::path::PathBuf;

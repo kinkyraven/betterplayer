@@ -71,6 +71,10 @@ impl Startup {
         Ok(true)
     }
 
+    pub(crate) fn ready_to_resize(&self) -> bool {
+        matches!(self.state().phase, Phase::Ready)
+    }
+
     pub(crate) fn close(&self) {
         let mut s = self.state();
         if matches!(s.phase, Phase::Starting) {

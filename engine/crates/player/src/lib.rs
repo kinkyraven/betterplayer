@@ -30,7 +30,7 @@ pub use stats::{Percentiles, RenderSnapshot};
 pub use vr::{VrKind, VrLayout, VrStatus, VrView};
 
 use enhance::Enhance;
-use frames::Frames;
+use frames::{Frames, Slots};
 use mpv::{Event, Mpv, Property};
 use render::{Msg, RenderConfig};
 use stats::RenderStats;
@@ -248,6 +248,13 @@ pub struct Player {
     has_video: Arc<AtomicBool>,
     vr: Arc<Mutex<Option<VrStatus>>>,
     audio: Arc<Mutex<OverrideState>>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SharedSlots {
+    pub set: u32,
+    pub handles: Vec<usize>,
+    pub adapter: Option<String>,
 }
 
 pub struct VrReply {
@@ -689,18 +696,44 @@ impl Player {
 
     pub fn resize_half(&self, width: u32, height: u32, external: Option<External>, half: Option<Half>) -> Result<(), String> {
         frames::validate_size(width, height, external)?;
-        let tx = self.tx.as_ref().ok_or("player closed")?;
-        if !self.startup.resize(half, || self.frames.reset(width, height, external))? {
-            let done = Arc::new(render::ResizeReply::default());
-            tx.send(Msg::Resize(width, height, external, half, done.clone())).map_err(|_| "render thread gone".to_string())?;
-            done.wait(Duration::from_secs(2))?;
+        let slots = Slots::Memory(external);
+        if !self.startup.resize(half, || self.frames.reset(width, height, slots))? {
+            self.replace_slots(width, height, slots, half)?;
         }
+        self.resized(width, height, half)
+    }
+
+    pub fn resize_shared(&self, width: u32, height: u32, half: Option<Half>) -> Result<SharedSlots, String> {
+        frames::validate_size(width, height, None)?;
+        if !self.startup.ready_to_resize() {
+            return Err("the player is still starting".into());
+        }
+        let slots = self.replace_slots(width, height, Slots::Shared, half)?;
+        let set = self.frames.set();
+        self.resized(width, height, half)?;
+        Ok(SharedSlots { set, ..slots })
+    }
+
+    pub fn release_frame(&self, set: u32, index: usize) {
+        self.frames.release(set, index);
+    }
+
+    fn replace_slots(&self, width: u32, height: u32, slots: Slots, half: Option<Half>) -> Result<SharedSlots, String> {
+        let tx = self.tx.as_ref().ok_or("player closed")?;
+        let done = Arc::new(render::ResizeReply::default());
+        tx.send(Msg::Resize(width, height, slots, half, done.clone())).map_err(|_| "render thread gone".to_string())?;
+        done.wait(Duration::from_secs(2))
+    }
+
+    fn resized(&self, width: u32, height: u32, half: Option<Half>) -> Result<(), String> {
         let (drawn, _) = Half::layout(half, width, height);
         if let Err(e) = self.enhance.lock().unwrap().set_output(&self.mpv, drawn) {
             push_log(&self.log, format!("enhance after resize: {e}"));
         }
         #[cfg(any(target_os = "macos", windows))]
-        let _ = tx.send(Msg::Redraw);
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(Msg::Redraw);
+        }
         Ok(())
     }
 

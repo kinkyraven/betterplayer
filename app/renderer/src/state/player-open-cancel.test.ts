@@ -79,6 +79,19 @@ it('keeps a subsequent local open working when the remote open is canceled', asy
   expect(mocks.engine.load.mock.calls[0]?.[0]).toBe('/local.mp4')
 })
 
+it('is opening until the last open has had its turn at tracking, however it ends', async () => {
+  const loaded = deferred<{ scripts: [] }>()
+  mocks.engine.load.mockReturnValueOnce(loaded.promise).mockRejectedValueOnce(new Error('no'))
+  const first = player.getState().open('/first.mp4')
+  expect(player.getState().opening).toBe(true)
+  await vi.waitFor(() => expect(mocks.engine.load).toHaveBeenCalledOnce())
+  await expect(player.getState().open('/missing.mp4')).rejects.toThrow('no')
+  expect(player.getState().opening).toBe(true)
+  loaded.resolve({ scripts: [] })
+  await first
+  expect(player.getState().opening).toBe(false)
+})
+
 it('passes cancellation to native loading and suppresses playback after an aborted load', async () => {
   const loaded = deferred<{ scripts: [] }>()
   mocks.engine.load.mockReturnValueOnce(loaded.promise)

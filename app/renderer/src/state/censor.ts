@@ -97,6 +97,8 @@ let lastRuns = -1
 let maskVersion = 0
 let engineOn = false
 
+export const censoring = () => engineOn
+
 export function censorMask(): CensorMask | null {
   if (!engineOn) return null
   const { censor } = useCensor.getState()

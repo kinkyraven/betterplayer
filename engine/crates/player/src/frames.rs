@@ -68,7 +68,40 @@ struct Unread {
     published: Instant,
     pts: Option<f64>,
     serial: u64,
-    moment: Option<Instant>,
+    made: Option<Made>,
+    seen: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Made {
+    pub asked: Instant,
+    pub moment: Instant,
+}
+
+#[derive(Default)]
+struct Steady {
+    asks: u32,
+    counted: u32,
+    late: u32,
+    needed: u32,
+}
+
+impl Steady {
+    const WINDOW: u32 = 64;
+    const FEW: u32 = 2;
+    const MOST: u32 = 2;
+
+    fn came(&mut self, asks: u32) {
+        self.counted += 1;
+        self.late += (asks > self.asks) as u32;
+        self.needed += (asks >= self.asks) as u32;
+        if self.late > Self::FEW && self.asks < Self::MOST {
+            *self = Steady { asks: self.asks + 1, ..Default::default() };
+        } else if self.counted >= Self::WINDOW {
+            let less = self.needed == 0 && self.asks > 1;
+            *self = Steady { asks: self.asks - less as u32, ..Default::default() };
+        }
+    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -86,11 +119,22 @@ impl Mean {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub enum Slots {
+    Memory(Option<External>),
+    #[cfg_attr(not(windows), allow(dead_code))]
+    Shared,
+}
+
+pub const SHARED: usize = 4;
+
 struct State {
-    slots: [Arc<FrameSlot>; 3],
+    slots: Vec<Arc<FrameSlot>>,
+    set: u32,
     width: u32,
     height: u32,
-    writing: usize,
+    free: Vec<usize>,
+    held: Vec<usize>,
     ready: Option<Unread>,
     next: Option<Unread>,
     early: u32,
@@ -99,8 +143,8 @@ struct State {
     dropped: u64,
     late: Mean,
     gap: Mean,
+    steady: Steady,
     asked: Option<Instant>,
-    reading: usize,
     hold: bool,
 }
 
@@ -130,12 +174,16 @@ pub struct Frames {
 
 impl Frames {
     pub fn new(width: u32, height: u32, hold: bool) -> Frames {
-        Frames { state: Mutex::new(State::new(width, height, None, hold)), tap: Mutex::new(None), published: Condvar::new(), taken: Condvar::new() }
+        Frames { state: Mutex::new(State::new(width, height, Slots::Memory(None), hold)), tap: Mutex::new(None), published: Condvar::new(), taken: Condvar::new() }
     }
 
-    pub fn reset(&self, width: u32, height: u32, external: Option<External>) {
+    pub fn reset(&self, width: u32, height: u32, slots: Slots) {
         let mut s = self.state.lock().unwrap();
-        *s = State { serial: s.serial, taken: s.taken, dropped: s.dropped, late: s.late, gap: s.gap, asked: s.asked, ..State::new(width, height, external, s.hold) };
+        *s = State { set: s.set + 1, serial: s.serial, taken: s.taken, dropped: s.dropped, late: s.late, gap: s.gap, steady: std::mem::take(&mut s.steady), asked: s.asked, ..State::new(width, height, slots, s.hold) };
+    }
+
+    pub fn set(&self) -> u32 {
+        self.state.lock().unwrap().set
     }
 
     pub fn size(&self) -> (u32, u32) {
@@ -143,10 +191,30 @@ impl Frames {
         (s.width, s.height)
     }
 
-    pub fn writing(&self) -> Arc<FrameSlot> {
+    pub fn claim(&self) -> Option<usize> {
         let mut s = self.state.lock().unwrap();
-        s.drop_older();
-        s.slots[s.writing].clone()
+        if s.free.is_empty() {
+            s.drop_older();
+        }
+        if s.free.is_empty() { None } else { Some(s.free.remove(0)) }
+    }
+
+    pub fn give_back(&self, index: usize) {
+        self.state.lock().unwrap().free.push(index);
+    }
+
+    pub fn has_free(&self) -> bool {
+        !self.state.lock().unwrap().free.is_empty()
+    }
+
+    pub fn release(&self, set: u32, index: usize) {
+        let mut s = self.state.lock().unwrap();
+        if s.set == set && s.slots.is_empty() {
+            if let Some(at) = s.held.iter().position(|i| *i == index) {
+                s.held.remove(at);
+                s.free.push(index);
+            }
+        }
     }
 
     pub fn slot(&self, index: usize) -> Arc<FrameSlot> {
@@ -175,45 +243,41 @@ impl Frames {
     #[cfg_attr(not(windows), allow(dead_code))]
     pub fn forget_lateness(&self) {
         let mut s = self.state.lock().unwrap();
-        (s.late, s.gap) = Default::default();
+        (s.late, s.gap, s.steady) = Default::default();
     }
 
-    pub fn publish(&self, pts: Option<f64>) {
-        self.put(pts, None);
+    pub fn publish(&self, index: usize, pts: Option<f64>) {
+        self.put(index, pts, None);
     }
 
-    pub fn queue(&self, moment: Instant) {
-        self.put(None, Some(moment));
+    pub fn queue(&self, index: usize, made: Made) {
+        self.put(index, None, Some(made));
     }
 
-    fn put(&self, pts: Option<f64>, moment: Option<Instant>) {
+    fn put(&self, index: usize, pts: Option<f64>, made: Option<Made>) {
         let tap = self.tap.lock().unwrap().clone();
         let (slot, width, height, serial) = {
             let mut s = self.state.lock().unwrap();
             s.drop_older();
             s.serial += 1;
-            (s.slots[s.writing].clone(), s.width, s.height, s.serial)
+            (s.slots.get(index).cloned(), s.width, s.height, s.serial)
         };
-        if let Some(tap) = tap {
+        if let (Some(tap), Some(slot)) = (tap, slot) {
             tap(unsafe { slot.as_slice() }, width, height, serial);
         }
         let mut s = self.state.lock().unwrap();
         if s.hold && s.ready.is_some() {
             s = self.taken.wait_timeout_while(s, HOLD, |s| s.ready.is_some()).unwrap().0;
         }
-        let frame = Unread { index: s.writing, published: Instant::now(), pts, serial, moment };
-        if moment.is_some() && !s.hold && s.ready.is_some() {
+        let frame = Unread { index, published: Instant::now(), pts, serial, made, seen: false };
+        if made.is_some() && !s.hold && s.ready.is_some() {
             s.next = Some(frame);
             return;
         }
-        s.writing = match s.ready.take() {
-            Some(stale) => {
-                s.dropped += 1;
-                stale.index
-            }
-            None => (0..3).find(|i| *i != frame.index && *i != s.reading).unwrap(),
-        };
-        s.ready = Some(frame);
+        if let Some(stale) = s.ready.replace(frame) {
+            s.dropped += 1;
+            s.free.push(stale.index);
+        }
         drop(s);
         self.published.notify_one();
     }
@@ -230,24 +294,29 @@ impl Frames {
     }
 
     fn take(&self, s: &mut State) -> Option<Acquired> {
-        s.early = if s.next.as_ref().is_some_and(|next| next.published.elapsed() >= EARLY) { s.early + 1 } else { 0 };
-        if s.early >= TRIM {
-            s.early = 0;
-            s.drop_older();
-        }
         let now = Instant::now();
         if let Some(gap) = s.asked.replace(now).map(|before| now - before).filter(|gap| *gap < PAUSE) {
             s.gap.add(gap.as_secs_f64());
         }
-        let Unread { index, published, pts, serial, moment } = s.ready.take()?;
-        if let Some(late) = moment.map(|moment| now.saturating_duration_since(moment)).filter(|late| *late < PAUSE) {
+        s.count(now);
+        s.early = if s.next.as_ref().is_some_and(|next| next.published.elapsed() >= EARLY && s.due(next, now)) { s.early + 1 } else { 0 };
+        if s.early >= TRIM {
+            s.early = 0;
+            s.drop_older();
+        }
+        if s.next.is_none() && s.ready.as_ref().is_some_and(|ready| !s.due(ready, now)) {
+            return None;
+        }
+        let Unread { index, published, pts, serial, made, .. } = s.ready.take()?;
+        if let Some(late) = made.map(|made| now.saturating_duration_since(made.moment)).filter(|late| *late < PAUSE) {
             s.late.add(late.as_secs_f64());
         }
-        let free = std::mem::replace(&mut s.reading, index);
-        if let Some(next) = s.next.take() {
-            s.ready = Some(next);
-            s.writing = free;
+        s.ready = s.next.take();
+        if !s.slots.is_empty() {
+            let done = std::mem::take(&mut s.held);
+            s.free.extend(done);
         }
+        s.held.push(index);
         s.taken += 1;
         if s.hold {
             self.taken.notify_one();
@@ -257,17 +326,23 @@ impl Frames {
 }
 
 impl State {
-    fn new(width: u32, height: u32, external: Option<External>, hold: bool) -> State {
+    fn new(width: u32, height: u32, slots: Slots, hold: bool) -> State {
         let len = width as usize * height as usize * 4;
-        let slot = |i: usize| match external {
+        let memory = |external: Option<External>| (0..3).map(|i| Arc::new(match external {
             Some(ext) => FrameSlot::external(ext[i].0, ext[i].1.min(len)),
             None => FrameSlot::owned(len),
+        })).collect();
+        let (slots, free, held) = match slots {
+            Slots::Memory(external) => (memory(external), (0..3).collect(), Vec::new()),
+            Slots::Shared => (Vec::new(), Vec::new(), (0..SHARED).collect()),
         };
         State {
-            slots: [Arc::new(slot(0)), Arc::new(slot(1)), Arc::new(slot(2))],
+            slots,
+            set: 0,
             width,
             height,
-            writing: 0,
+            free,
+            held,
             ready: None,
             next: None,
             early: 0,
@@ -276,15 +351,36 @@ impl State {
             dropped: 0,
             late: Mean::default(),
             gap: Mean::default(),
+            steady: Steady::default(),
             asked: None,
-            reading: 2,
             hold,
         }
     }
 
+    fn asks_since(&self, made: &Made, now: Instant) -> Option<f64> {
+        (self.gap.value > 0.0).then(|| now.saturating_duration_since(made.asked).as_secs_f64() / self.gap.value)
+    }
+
+    fn count(&mut self, now: Instant) {
+        for i in 0..2 {
+            let Some(unread) = (if i == 0 { &mut self.ready } else { &mut self.next }) else { continue };
+            let Some(made) = unread.made.filter(|_| !std::mem::replace(&mut unread.seen, true)) else { continue };
+            if now.saturating_duration_since(made.asked) < PAUSE {
+                if let Some(asks) = self.asks_since(&made, now) {
+                    self.steady.came(asks.round() as u32);
+                }
+            }
+        }
+    }
+
+    fn due(&self, unread: &Unread, now: Instant) -> bool {
+        let asks = unread.made.and_then(|made| self.asks_since(&made, now));
+        asks.is_none_or(|asks| asks > self.steady.asks as f64 - 0.5)
+    }
+
     fn drop_older(&mut self) {
         if let Some(stale) = self.next.take().and_then(|next| self.ready.replace(next)) {
-            self.writing = stale.index;
+            self.free.push(stale.index);
             self.dropped += 1;
         }
     }
@@ -293,6 +389,18 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn publish(f: &Frames, pts: Option<f64>) {
+        f.publish(f.claim().unwrap(), pts);
+    }
+
+    fn made(moment: Instant) -> Made {
+        Made { asked: Instant::now() - Duration::from_secs(1), moment }
+    }
+
+    fn queue(f: &Frames, moment: Instant) {
+        f.queue(f.claim().unwrap(), made(moment));
+    }
 
     #[test]
     fn rejects_buffers_that_could_overwrite_host_memory() {
@@ -309,22 +417,21 @@ mod tests {
     fn rotation_never_hands_out_the_reading_slot() {
         let f = Frames::new(2, 2, false);
         assert!(f.acquire().is_none());
-        f.publish(None);
+        publish(&f, None);
         let a = f.acquire().unwrap().index;
-        f.publish(Some(1.5));
+        publish(&f, Some(1.5));
         assert_eq!(f.dropped(), 0);
-        f.publish(None);
+        publish(&f, None);
         assert_eq!(f.dropped(), 1, "second publish before acquire replaces the unread frame");
         let b = f.acquire().unwrap().index;
         assert_ne!(a, b);
-        let w = f.state.lock().unwrap().writing;
-        assert_ne!(w, b);
+        assert_ne!(f.claim().unwrap(), b);
     }
 
     #[test]
     fn held_publish_waits_for_the_reader() {
         let f = Arc::new(Frames::new(2, 2, true));
-        f.publish(Some(0.0));
+        publish(&f, Some(0.0));
         let reader = {
             let f = f.clone();
             std::thread::spawn(move || {
@@ -333,14 +440,14 @@ mod tests {
             })
         };
         let t0 = Instant::now();
-        f.publish(Some(1.0));
+        publish(&f, Some(1.0));
         assert_eq!(f.dropped(), 0, "waited for the first frame to be taken rather than replacing it");
         assert!(t0.elapsed() >= Duration::from_millis(20));
         assert_eq!(reader.join().unwrap(), Some(0.0));
         assert_eq!(f.acquire().unwrap().pts, Some(1.0));
-        f.publish(None);
+        publish(&f, None);
         let t0 = Instant::now();
-        f.queue(Instant::now());
+        queue(&f, Instant::now());
         assert_eq!(f.dropped(), 1, "no reader: replaced after the hold ran out, never queued");
         assert!(t0.elapsed() >= HOLD);
     }
@@ -351,18 +458,19 @@ mod tests {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let tap = seen.clone();
         f.set_tap(Some(Arc::new(move |b: &[u8], w, h, serial| tap.lock().unwrap().push((b.len(), w, h, serial)))));
-        f.publish(None);
-        f.publish(None);
+        publish(&f, None);
+        publish(&f, None);
         assert_eq!(f.acquire().unwrap().serial, 2);
-        f.reset(4, 2, None);
-        f.publish(None);
+        f.reset(4, 2, Slots::Memory(None));
+        publish(&f, None);
         assert_eq!(f.acquire().unwrap().serial, 3, "counts on across a resize");
         assert_eq!(*seen.lock().unwrap(), vec![(16, 2, 2, 1), (16, 2, 2, 2), (32, 4, 2, 3)]);
     }
 
     fn put(f: &Frames, value: u8, queued: bool) {
-        unsafe { f.writing().as_ptr().write_bytes(value, f.writing().len) };
-        if queued { f.queue(Instant::now()) } else { f.publish(None) }
+        let slot = f.claim().unwrap();
+        unsafe { f.slot(slot).as_ptr().write_bytes(value, f.slot(slot).len) };
+        if queued { f.queue(slot, made(Instant::now())) } else { f.publish(slot, None) }
     }
 
     fn read(f: &Frames) -> Option<u8> {
@@ -399,7 +507,7 @@ mod tests {
         assert_eq!((read(&f), read(&f)), (Some(3), None));
         put(&f, 4, true);
         put(&f, 5, true);
-        f.reset(4, 2, None);
+        f.reset(4, 2, Slots::Memory(None));
         assert_eq!(read(&f), None);
         put(&f, 6, true);
         put(&f, 7, true);
@@ -447,16 +555,136 @@ mod tests {
         let f = Frames::new(2, 2, false);
         for n in 0..Mean::SPAN as u64 {
             assert_eq!(f.extra_lateness().is_some(), n >= Mean::SPAN as u64 / 2, "after {n}");
-            f.queue(Instant::now() - Duration::from_millis(if n % 2 == 0 { 20 } else { 30 }));
+            queue(&f, Instant::now() - Duration::from_millis(if n % 2 == 0 { 20 } else { 30 }));
             f.state.lock().unwrap().asked = Some(Instant::now() - Duration::from_millis(if n % 8 == 0 { 1000 } else { 10 }));
             f.acquire();
         }
         let extra = f.extra_lateness().unwrap();
         assert!((extra - 0.015).abs() < 0.003, "{extra}");
-        f.queue(Instant::now() - Duration::from_secs(1));
+        queue(&f, Instant::now() - Duration::from_secs(1));
         f.acquire();
         assert!((f.extra_lateness().unwrap() - extra).abs() < 0.001, "unread while the host was away");
         f.forget_lateness();
         assert_eq!(f.extra_lateness(), None);
+    }
+
+    #[test]
+    fn pictures_that_straddle_a_request_all_wait_for_the_later() {
+        let mut steady = Steady::default();
+        let run = |steady: &mut Steady, asks: &[u32]| {
+            for i in 0..Steady::WINDOW as usize * 3 {
+                steady.came(asks[i % asks.len()]);
+            }
+            steady.asks
+        };
+        assert_eq!(run(&mut steady, &[1]), 1, "no longer than they need");
+        assert_eq!(run(&mut steady, &[1, 1, 1, 1, 2]), 2);
+        assert_eq!(run(&mut steady, &[1, 2, 3, 9]), Steady::MOST);
+        let mut rare = [1; Steady::WINDOW as usize];
+        rare[5] = 2;
+        assert_eq!(run(&mut steady, &[1]), 1, "back when none does");
+        assert_eq!(run(&mut steady, &rare), 1, "a rare late one holds up none");
+    }
+
+    #[test]
+    fn a_picture_is_handed_over_at_its_request_and_a_plain_frame_at_once() {
+        let f = Frames::new(2, 2, false);
+        let ago = |ms| Made { asked: Instant::now() - Duration::from_millis(ms), moment: Instant::now() };
+        {
+            let mut s = f.state.lock().unwrap();
+            s.steady.asks = 2;
+            (0..Mean::SPAN * 8).for_each(|_| s.gap.add(0.01));
+        }
+        f.queue(f.claim().unwrap(), ago(9));
+        assert!(f.acquire().is_none(), "ready for the first request, wanted at the second");
+        publish(&f, Some(1.0));
+        assert_eq!(f.acquire().unwrap().pts, Some(1.0));
+        f.queue(f.claim().unwrap(), ago(19));
+        assert!(f.acquire().is_some());
+    }
+
+    #[test]
+    fn one_picture_a_request_after_late_ones_is_neither_held_up_nor_dropped() {
+        let f = shared();
+        (0..Mean::SPAN * 8).for_each(|_| f.state.lock().unwrap().gap.add(0.01));
+        let take = || f.acquire().map(|taken| f.release(f.set(), taken.index));
+        let queue = |ms| f.queue(f.claim().unwrap(), Made { asked: Instant::now() - Duration::from_millis(ms), moment: Instant::now() });
+        for _ in 0..12 {
+            queue(40);
+            assert!(take().is_some());
+        }
+        assert_eq!(f.state.lock().unwrap().steady.asks, Steady::MOST);
+        queue(0);
+        assert!(take().is_none(), "this one can wait");
+        for _ in 0..200 {
+            queue(0);
+            assert!(take().is_some(), "with another behind it, it cannot");
+        }
+        assert_eq!(f.dropped(), 0);
+    }
+
+    fn shared() -> Frames {
+        let f = Frames::new(2, 2, false);
+        f.reset(2, 2, Slots::Shared);
+        assert_eq!(f.claim(), None, "the host has them all until it has looked");
+        (0..SHARED).for_each(|i| f.release(f.set(), i));
+        f
+    }
+
+    #[test]
+    fn a_texture_is_drawn_into_again_only_once_released() {
+        let f = shared();
+        let mut last = None;
+        for _ in 0..3 {
+            publish(&f, None);
+            let taken = f.acquire().unwrap().index;
+            assert_ne!(Some(taken), last, "the longest unused first");
+            last = Some(taken);
+        }
+        let (free, mut taken) = (f.claim().unwrap(), f.state.lock().unwrap().held.clone());
+        assert!(!taken.contains(&free));
+        assert_eq!((f.claim(), f.has_free()), (None, false), "never waits for one, nor takes one the host has");
+        f.give_back(free);
+        let first = taken.remove(0);
+        f.release(f.set(), first);
+        f.release(f.set(), first);
+        f.release(f.set() - 1, taken[0]);
+        f.release(f.set(), 99);
+        assert_eq!((f.claim(), f.claim(), f.claim()), (Some(free), Some(first), None), "each once, and none of an old set");
+    }
+
+    #[test]
+    fn textures_come_in_the_order_memory_does_with_one_more_to_draw() {
+        let f = shared();
+        publish(&f, None);
+        let read = f.acquire().unwrap().index;
+        queue(&f, Instant::now());
+        queue(&f, Instant::now());
+        let drawn = f.claim().unwrap();
+        assert_eq!(f.dropped(), 0);
+        f.queue(drawn, made(Instant::now()));
+        assert_eq!(f.dropped(), 1);
+        f.release(f.set(), read);
+        assert_eq!((f.acquire().unwrap().serial, f.acquire().unwrap().serial), (3, 4));
+        (0..SHARED).for_each(|i| f.release(f.set(), i));
+        queue(&f, Instant::now());
+        queue(&f, Instant::now());
+        publish(&f, None);
+        assert_eq!((f.acquire().unwrap().serial, f.acquire().is_none()), (7, true));
+        assert_eq!(f.state.lock().unwrap().free.len(), SHARED - 1);
+    }
+
+    #[test]
+    fn a_change_between_memory_and_textures_drops_what_is_unread_and_counts_on() {
+        let f = shared();
+        let tapped = Arc::new(Mutex::new(Vec::new()));
+        let seen = tapped.clone();
+        f.set_tap(Some(Arc::new(move |_: &[u8], _, _, serial| seen.lock().unwrap().push(serial))));
+        publish(&f, None);
+        f.reset(2, 2, Slots::Memory(None));
+        assert!(f.acquire().is_none());
+        publish(&f, None);
+        assert_eq!(f.acquire().unwrap().serial, 2);
+        assert_eq!(*tapped.lock().unwrap(), [2], "no bytes of a texture to see");
     }
 }

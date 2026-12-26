@@ -17,7 +17,7 @@ import * as client from '@/engine/client'
 import { side } from '@/engine/side'
 import { on } from '@/ipc'
 import { toRgb } from '@/lib/rgb'
-import { MAX_BOXES, censorMask, type CensorMask } from '@/state/censor'
+import { MAX_BOXES, censorMask, censoring, type CensorMask } from '@/state/censor'
 import * as live from '@/state/live'
 import { useCompare } from '@/state/compare'
 import { usePlayer } from '@/state/player'
@@ -332,6 +332,7 @@ class Stage {
   private drag: { x: number; y: number } | null = null
   private dirty = true
   private hasFrame = false
+  private unseen = false
   private frameSource: { path: string | null; seekGeneration: number; timeMs: number } | null = null
   private slot: HTMLElement | null = null
   private shown = true
@@ -360,10 +361,12 @@ class Stage {
     const gl = canvas.getContext('webgl2', { alpha: false, antialias: false, depth: false, stencil: false, powerPreference: 'high-performance' })
     if (!gl) throw new Error('WebGL2 unavailable')
     this.gl = gl
+    client.shareWith(gl)
     this.initGl()
     canvas.addEventListener('webglcontextlost', (e) => {
       e.preventDefault()
       this.lost = true
+      client.dropShared()
     })
     canvas.addEventListener('webglcontextrestored', () => {
       this.matteTex = null
@@ -525,7 +528,7 @@ class Stage {
   capture() {
     const p = usePlayer.getState()
     const source = this.frameSource
-    if (!this.hasFrame || this.lost || !this.presenting || (this.pending && this.maskOn) || !source || !p.path || p.audio || !p.snapshot.loaded || source.path !== p.path || source.seekGeneration !== live.get().seekGeneration) return null
+    if (!this.hasFrame || this.hidden || this.lost || !this.presenting || (this.pending && this.maskOn) || !source || !p.path || p.audio || !p.snapshot.loaded || source.path !== p.path || source.seekGeneration !== live.get().seekGeneration) return null
     const canvas = document.createElement('canvas')
     const scale = Math.min(1, 960 / Math.max(this.canvas.width, this.canvas.height))
     canvas.width = Math.max(1, Math.round(this.canvas.width * scale))
@@ -594,13 +597,25 @@ class Stage {
     this.mips2 = false
   }
 
+  private get pixels() {
+    return tracksFrames() || censoring() || this.split || (usePlayer.getState().opening && client.frames.length > 0)
+  }
+
+  private get hidden() {
+    return this.unseen && censoring()
+  }
+
   private layout() {
-    if (!this.slot || performance.now() < this.resizeRetryAt) return
+    if (performance.now() < this.resizeRetryAt) return
     const vw = client.engine.videoWidth() || this.fitted.w
     const vh = client.engine.videoHeight() || this.fitted.h
     const whole = tracksFrames()
     try {
-      client.resize(this.canvas.clientWidth, this.canvas.clientHeight, this.projection, vw, vh, whole)
+      if (!this.slot) {
+        client.route(this.pixels)
+        return
+      }
+      client.resize(this.canvas.clientWidth, this.canvas.clientHeight, this.projection, vw, vh, whole, this.pixels)
       this.whole = whole
       this.ensureTexture()
       side?.resize(client.width, client.height, client.half)
@@ -709,6 +724,7 @@ class Stage {
   }
 
   private draw() {
+    if (this.hidden) return
     const { gl, uniforms: u, projection: p, look: l } = this
     gl.uniform1i(u.mode, p.kind === 'flat' ? 0 : p.kind === 'fisheye' ? 2 : 1)
     gl.uniform1f(u.hfov, p.kind === 'equirect360' ? Math.PI * 2 : ((lensDegrees(p) ?? 180) * Math.PI) / 180)
@@ -724,16 +740,48 @@ class Stage {
     gl.drawArrays(gl.TRIANGLES, 0, 3)
   }
 
+  private upload(frame: Uint8Array | client.SharedFrame, bytes: number): boolean {
+    const { gl } = this
+    gl.bindTexture(gl.TEXTURE_2D, this.tex)
+    if (!(frame instanceof Uint8Array)) {
+      if (censoring()) {
+        frame.drop()
+        return false
+      }
+      if (!frame.copy(this.texW, this.texH)) return false
+      this.unseen = true
+      return true
+    }
+    if (frame.length !== bytes) return false
+    this.unseen = false
+    gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, this.texW, this.texH, gl.RGBA, gl.UNSIGNED_BYTE, frame)
+    return true
+  }
+
   private readonly frame = () => {
     requestAnimationFrame(this.frame)
     if (this.headset) this.updatePresenting()
     if ((this.slot || this.headset) && this.presenting && !this.lost) {
       const vw = client.engine.videoWidth()
       const vh = client.engine.videoHeight()
-      if (this.resizeRetryAt || !this.textureFits || (vw > 0 && vh > 0 && (vw !== this.fitted.w || vh !== this.fitted.h)) || tracksFrames() !== this.whole) this.layout()
-      const buffer = client.acquireFrame()
+      if (this.resizeRetryAt || !this.textureFits || (vw > 0 && vh > 0 && (vw !== this.fitted.w || vh !== this.fitted.h)) || tracksFrames() !== this.whole || !client.routed(this.pixels)) this.layout()
+      const frame = client.acquireFrame()
       const now = performance.now()
       const bytes = this.texW * this.texH * 4
+      if (frame && this.upload(frame, bytes)) {
+        this.hasFrame = true
+        this.frameSource = { path: usePlayer.getState().path, seekGeneration: live.get().seekGeneration, timeMs: live.get().timeMs }
+        this.mips = false
+        const serial = client.engine.frameSerial()
+        this.pending = { serial, first: this.pending?.first ?? serial, since: this.pending?.since ?? now }
+        if (frame instanceof Uint8Array && tracksFrames()) {
+          if (now - this.lastTrack >= TRACK_MIN_INTERVAL_MS) {
+            this.lastTrack = now
+            const f = toRgb(frame, this.texW, this.texH, client.engine.bgra())
+            client.engine.trackFrame(f.rgb, f.width, f.height, live.get().timeMs, 3)
+          }
+        }
+      }
       const sideBuffer = this.split ? side?.acquireFrame() : null
       if (sideBuffer && sideBuffer.length === bytes && this.tex2) {
         const { gl } = this
@@ -745,24 +793,7 @@ class Stage {
         this.dirty = true
       }
       const mask = censorMask()
-      if (this.keying?.kind === 'mask' && ((buffer && buffer.length === bytes) || now - this.matteAskedAt >= MATTE_POLL_MS) && this.readMatte(now)) this.dirty = true
-      if (buffer && buffer.length === bytes) {
-        const { gl } = this
-        gl.bindTexture(gl.TEXTURE_2D, this.tex)
-        gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, this.texW, this.texH, gl.RGBA, gl.UNSIGNED_BYTE, buffer)
-        this.hasFrame = true
-        this.frameSource = { path: usePlayer.getState().path, seekGeneration: live.get().seekGeneration, timeMs: live.get().timeMs }
-        this.mips = false
-        const serial = client.engine.frameSerial()
-        this.pending = { serial, first: this.pending?.first ?? serial, since: this.pending?.since ?? now }
-        if (tracksFrames()) {
-          if (now - this.lastTrack >= TRACK_MIN_INTERVAL_MS) {
-            this.lastTrack = now
-            const f = toRgb(buffer, this.texW, this.texH, client.engine.bgra())
-            client.engine.trackFrame(f.rgb, f.width, f.height, live.get().timeMs, 3)
-          }
-        }
-      }
+      if (this.keying?.kind === 'mask' && (frame || now - this.matteAskedAt >= MATTE_POLL_MS) && this.readMatte(now)) this.dirty = true
       const p = this.pending
       if (p) {
         const waited = now - p.since

@@ -8,7 +8,7 @@ use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11Texture2D};
 use super::egl::{D3dImage, Gpu};
 use super::fruc::{self, FrucThread};
 use crate::enhance::FrameGenShared;
-use crate::frames::Frames;
+use crate::frames::{Frames, Made};
 use crate::mpv::Mpv;
 use crate::render::Msg;
 
@@ -110,7 +110,7 @@ impl Timeline {
     fn arrived(&mut self, now: f64, wanted: f64, taken: u64) -> bool {
         let asked = std::mem::take(&mut self.load.asked_now);
         let delivered = taken - std::mem::replace(&mut self.load.taken, taken);
-        if self.pace.pair && asked as f64 >= wanted * 0.9 {
+        if self.pace.pair && !self.cut && asked as f64 >= wanted * 0.9 {
             self.load.pairs += 1;
             self.load.delivered += delivered;
         }
@@ -260,13 +260,13 @@ pub(crate) struct FrameGen {
     request: Option<(f64, f64)>,
     job: Option<Job>,
     ready: Option<Ready>,
-    moment: Instant,
+    made: Made,
 }
 
 impl FrameGen {
     pub fn new(shared: Arc<Mutex<FrameGenShared>>, mpv: Arc<Mpv>, gpu: Gpu, device: ID3D11Device, wake: Sender<Msg>) -> FrameGen {
         let now = Instant::now();
-        FrameGen { shared, mpv, gpu, device, wake, epoch: now, target_fps: 0.0, rate: 0.0, failure: None, size: (0, 0), sized_at: now, session: None, timeline: Timeline::default(), making: false, extra: None, lag: Lag::default(), request: None, job: None, ready: None, moment: now }
+        FrameGen { shared, mpv, gpu, device, wake, epoch: now, target_fps: 0.0, rate: 0.0, failure: None, size: (0, 0), sized_at: now, session: None, timeline: Timeline::default(), making: false, extra: None, lag: Lag::default(), request: None, job: None, ready: None, made: Made { asked: now, moment: now } }
     }
 
     fn secs(&self, at: Instant) -> f64 {
@@ -429,7 +429,8 @@ impl FrameGen {
         }
         let (Some((position, at)), Some(session)) = (self.request.take(), &mut self.session) else { return false };
         self.timeline.started(position, at, 1.0 / self.rate);
-        self.moment = self.epoch + Duration::from_secs_f64(self.timeline.moment(position).max(0.0));
+        let instant = |secs: f64| self.epoch + Duration::from_secs_f64(secs.max(0.0));
+        self.made = Made { asked: instant(at), moment: instant(self.timeline.moment(position)) };
         if position.fract() == 0.0 {
             self.ready = Some(Ready::Frame(position as u64));
             return true;
@@ -442,7 +443,7 @@ impl FrameGen {
         self.ready.is_some()
     }
 
-    pub fn draw(&mut self, fbo: u32, rect: Rect) -> Option<Instant> {
+    pub fn draw(&mut self, fbo: u32, rect: Rect) -> Option<Made> {
         let ready = self.ready.take()?;
         let session = self.session.as_ref().filter(|s| s.size == (rect.2, rect.3));
         if let Some(session) = session {
@@ -453,7 +454,7 @@ impl FrameGen {
             };
             blit(from.image.fbo, (0, 0), fbo, (rect.0, rect.1), (rect.2, rect.3));
         }
-        let drawn = session.map(|_| self.moment);
+        let drawn = session.map(|_| self.made);
         if let Ready::Failed(e) = ready {
             self.timeline.caught_up();
             self.fail(e);
@@ -532,7 +533,7 @@ mod tests {
         assert_eq!(shown(120.0, 60.0, None), [4.4, 4.8, 5.0]);
     }
 
-    fn share(rate: f64, hz: f64, watching: f64, nth: u64) -> Option<f64> {
+    fn share(rate: f64, hz: f64, watching: f64, nth: u64, refused: bool) -> Option<f64> {
         let (mut timeline, mut made) = (Timeline::default(), 0);
         let per_pair = rate / 24.0;
         for frame in 0..3 * WINDOW {
@@ -547,6 +548,9 @@ mod tests {
                     if let Some(position) = timeline.asked(now, 1.0 / rate) {
                         made += 1;
                         timeline.started(position, now, 1.0 / rate);
+                        if refused && frame % 2 == 0 && timeline.load.asked_now >= 3 && position.fract() > 0.0 {
+                            timeline.cut(position);
+                        }
                     }
                 }
                 now += 1.0 / hz;
@@ -557,11 +561,12 @@ mod tests {
 
     #[test]
     fn a_gpu_that_does_not_keep_up_is_found_out_and_a_host_that_asks_little_is_not() {
-        assert!(share(120.0, 120.0, 1.0, 1).unwrap() > 0.9, "24 into 120, all made");
-        assert!(share(120.0, 120.0, 1.0, 2).unwrap() < KEEPS_UP, "all made and every other replaced unread: 60 would be even");
-        assert!(share(60.0, 144.0, 1.0, 1).unwrap() > 0.9, "a faster display than the target");
-        assert_eq!(share(120.0, 60.0, 1.0, 1), None, "a 60 Hz display asks for no more than it gets");
-        assert!(share(60.0, 144.0, 0.5, 1).unwrap() > KEEPS_UP);
+        assert!(share(120.0, 120.0, 1.0, 1, false).unwrap() > 0.9, "24 into 120, all made");
+        assert!(share(120.0, 120.0, 1.0, 2, false).unwrap() < KEEPS_UP, "all made and every other replaced unread: 60 would be even");
+        assert!(share(60.0, 144.0, 1.0, 1, false).unwrap() > 0.9, "a faster display than the target");
+        assert_eq!(share(120.0, 60.0, 1.0, 1, false), None, "a 60 Hz display asks for no more than it gets");
+        assert!(share(60.0, 144.0, 0.5, 1, false).unwrap() > KEEPS_UP);
+        assert!(share(120.0, 240.0, 1.0, 1, true).unwrap() > 0.9, "pairs the library refuses are not judged");
     }
 
     #[test]

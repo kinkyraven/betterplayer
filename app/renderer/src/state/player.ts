@@ -111,6 +111,7 @@ interface PlayerState {
   takePauseRequest: () => boolean
   markEnded: () => void
   sheet: SheetTab | null
+  opening: boolean
   snapshot: PlayerSnapshot
   mark: number | null
   open: (path: string, startSeconds?: number, playlist?: PlaylistPlayback, showPlayer?: boolean, signal?: AbortSignal, handoff?: BrowserHandoff, endSeconds?: number) => Promise<void>
@@ -251,6 +252,17 @@ export const usePlayer = create<PlayerState>()((set, get) => {
     void invoke('video:set', path, next)
   }
 
+  let opens = 0
+  const marked = (open: PlayerState['open']): PlayerState['open'] => async (...args) => {
+    opens++
+    set({ opening: true })
+    try {
+      await open(...args)
+    } finally {
+      if (--opens === 0) set({ opening: false })
+    }
+  }
+
   return {
     path: null,
     title: '',
@@ -270,9 +282,10 @@ export const usePlayer = create<PlayerState>()((set, get) => {
     suggestions: null,
     sheet: null,
     mark: null,
+    opening: false,
     snapshot: { durationMs: 0, paused: true, loaded: false, rate: 1, flagsVersion: -1, videoWidth: 0, videoHeight: 0, error: null },
 
-    open: async (path, startSeconds, playlist, showPlayer = true, signal, handoff, endSeconds) => {
+    open: marked(async (path, startSeconds, playlist, showPlayer = true, signal, handoff, endSeconds) => {
       if (signal?.aborted) return
       const callerSignal = signal
       browserLoad?.abort()
@@ -404,7 +417,7 @@ export const usePlayer = create<PlayerState>()((set, get) => {
       void invoke('library:played', path)
       pushParams()
       await settingsStore.addRecent(path)
-    },
+    }),
     openLibraryMedia: async (media) => {
       const { playlistId } = useLibrary.getState()
       if (playlistId == null) return get().open(media.path)
