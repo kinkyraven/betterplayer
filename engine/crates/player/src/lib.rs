@@ -831,7 +831,7 @@ impl Player {
     pub fn acquire(&self) -> Option<usize> {
         if self.mpv.picture_lag.load(Ordering::Relaxed) != 0 {
             if let Some(tx) = &self.tx {
-                let _ = tx.send(Msg::Wanted);
+                let _ = tx.send(Msg::Wanted(std::time::Instant::now()));
             }
         }
         let a = self.frames.acquire()?;
@@ -891,8 +891,8 @@ impl Drop for Player {
     }
 }
 
-fn picture_lag(applied: f64, interval: f64, speed: f64) -> f64 {
-    let lag = interval * speed;
+fn picture_lag(applied: f64, late: f64, speed: f64) -> f64 {
+    let lag = late * speed;
     if lag > 0.0 && (lag - applied).abs() < 0.002 { applied } else { lag }
 }
 

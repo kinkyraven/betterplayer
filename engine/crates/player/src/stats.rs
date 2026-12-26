@@ -50,7 +50,7 @@ impl RenderStats {
         RenderStats { inner: Mutex::new(Inner::default()) }
     }
 
-    pub fn record(&self, render_ms: f32, readback_ms: f32, dropped: bool) {
+    pub fn record(&self, render_ms: f32, readback_ms: f32, dropped: u64) {
         let mut s = self.inner.lock().unwrap();
         let now = Instant::now();
         if let Some(prev) = s.last_frame {
@@ -58,9 +58,7 @@ impl RenderStats {
         }
         s.last_frame = Some(now);
         s.frames += 1;
-        if dropped {
-            s.dropped += 1;
-        }
+        s.dropped = dropped;
         push(&mut s.render_ms, render_ms);
         push(&mut s.readback_ms, readback_ms);
     }

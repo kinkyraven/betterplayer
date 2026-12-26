@@ -1,11 +1,13 @@
 use std::ffi::c_void;
 use std::sync::OnceLock;
+use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
+use std::thread::JoinHandle;
 
 use libloading::{Library, Symbol};
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_FENCE_FLAG_SHARED, D3D11_RESOURCE_MISC_SHARED, D3D11_RESOURCE_MISC_SHARED_NTHANDLE,
-    D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11CreateDevice, ID3D11Device, ID3D11Device5, ID3D11DeviceContext4, ID3D11Fence, ID3D11Texture2D,
+    D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11CreateDevice, ID3D11Device, ID3D11Device5, ID3D11DeviceContext4, ID3D11Fence, ID3D11Multithread, ID3D11Texture2D,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
 use windows::core::Interface;
@@ -171,33 +173,34 @@ pub fn probe() -> Result<(), String> {
         .map_err(|e| format!("D3D11CreateDevice: {e}"))?;
     let device = device.ok_or("D3D11CreateDevice returned no device")?;
     let textures = [texture(&device, SIZE)?, texture(&device, SIZE)?, texture(&device, SIZE)?];
-    Fruc::new(&device, SIZE.0, SIZE.1, &[&textures[0], &textures[1], &textures[2]]).map(|_| ())
+    Fruc::new(&device, SIZE, &textures, &fence(&device)?.0).map(|_| ())
 }
 
-pub struct Fruc {
+fn fence(device: &ID3D11Device) -> Result<(ID3D11Fence, ID3D11DeviceContext4), String> {
+    (|| -> windows::core::Result<_> {
+        let device5: ID3D11Device5 = device.cast()?;
+        let context: ID3D11DeviceContext4 = unsafe { device.GetImmediateContext()? }.cast()?;
+        let mut fence: Option<ID3D11Fence> = None;
+        unsafe { device5.CreateFence(0, D3D11_FENCE_FLAG_SHARED, &mut fence)? };
+        let fence = fence.ok_or_else(|| windows::core::Error::from_hresult(windows::Win32::Foundation::E_FAIL))?;
+        Ok((fence, context))
+    })()
+    .map_err(|e| format!("frame generation needs shared D3D11 fences: {e}"))
+}
+
+struct Fruc {
     api: &'static Api,
     handle: Handle,
     cuda_context: *mut c_void,
-    fence: ID3D11Fence,
-    context: ID3D11DeviceContext4,
-    value: u64,
 }
 
 impl Fruc {
-    pub fn new(device: &ID3D11Device, width: u32, height: u32, textures: &[&ID3D11Texture2D]) -> Result<Fruc, String> {
+    fn new(device: &ID3D11Device, (width, height): (u32, u32), textures: &[ID3D11Texture2D], fence: &ID3D11Fence) -> Result<Fruc, String> {
         let api = api()?;
         if textures.len() > MAX_RESOURCE {
             return Err(format!("NvOFFRUC takes at most {MAX_RESOURCE} textures"));
         }
-        let (device5, fence, context) = (|| -> windows::core::Result<_> {
-            let device5: ID3D11Device5 = device.cast()?;
-            let context: ID3D11DeviceContext4 = unsafe { device.GetImmediateContext()? }.cast()?;
-            let mut fence: Option<ID3D11Fence> = None;
-            unsafe { device5.CreateFence(0, D3D11_FENCE_FLAG_SHARED, &mut fence)? };
-            let fence = fence.ok_or_else(|| windows::core::Error::from_hresult(windows::Win32::Foundation::E_FAIL))?;
-            Ok((device5, fence, context))
-        })()
-        .map_err(|e| format!("frame generation needs shared D3D11 fences: {e}"))?;
+        let device5: ID3D11Device5 = device.cast().map_err(|e| format!("frame generation needs ID3D11Device5: {e}"))?;
         let param = CreateParam {
             width,
             height,
@@ -216,8 +219,8 @@ impl Fruc {
             });
         }
         let cuda_context = cuda().map_or(std::ptr::null_mut(), Cuda::current);
-        let fruc = Fruc { api, handle, cuda_context, fence, context, value: 0 };
-        let mut param = RegisterParam { resources: [std::ptr::null_mut(); MAX_RESOURCE], fence: fruc.fence.as_raw(), count: textures.len() as u32 };
+        let fruc = Fruc { api, handle, cuda_context };
+        let mut param = RegisterParam { resources: [std::ptr::null_mut(); MAX_RESOURCE], fence: fence.as_raw(), count: textures.len() as u32 };
         for (slot, texture) in param.resources.iter_mut().zip(textures) {
             *slot = texture.as_raw();
         }
@@ -228,29 +231,20 @@ impl Fruc {
         Ok(fruc)
     }
 
-    pub fn process(&mut self, input: &ID3D11Texture2D, input_ts: f64, output: Option<(&ID3D11Texture2D, f64)>) -> Result<bool, String> {
-        let drawn = self.value + 1;
-        let written = self.value + 2;
-        unsafe {
-            self.context.Signal(&self.fence, drawn).map_err(|e| format!("frame generation fence: {e}"))?;
-            self.context.Flush();
-        }
+    fn process(&mut self, input: Timed, output: Timed, only_take: bool, drawn: u64, written: u64) -> Result<bool, String> {
         let mut repeated = false;
-        let frame = |texture: *mut c_void, timestamp: f64, repetition: *mut bool| FrameData { frame: texture, timestamp, cuda_pitch: 0, repetition, reserved: [0; 32] };
+        let frame = |(texture, timestamp): Timed, repetition: *mut bool| FrameData { frame: texture.as_raw(), timestamp, cuda_pitch: 0, repetition, reserved: [0; 32] };
         let in_params = ProcessIn {
-            input: frame(input.as_raw(), input_ts, std::ptr::null_mut()),
-            flags: output.is_none() as u32,
+            input: frame(input, std::ptr::null_mut()),
+            flags: only_take as u32,
             sync: Sync { fence_value: drawn, unused: 0 },
             reserved: [0; 32],
         };
-        let (out_texture, out_ts) = output.map_or((input.as_raw(), input_ts), |(t, ts)| (t.as_raw(), ts));
-        let out_params = ProcessOut { output: frame(out_texture, out_ts, &mut repeated), sync: Sync { fence_value: written, unused: 0 }, reserved: [0; 32] };
+        let out_params = ProcessOut { output: frame(output, &mut repeated), sync: Sync { fence_value: written, unused: 0 }, reserved: [0; 32] };
         let status = unsafe { (self.api.process)(self.handle, &in_params, &out_params) };
         if status != Status::SUCCESS {
             return Err(format!("NvOFFRUCProcess failed with code {}", status.0));
         }
-        self.value = written;
-        unsafe { self.context.Wait(&self.fence, written) }.map_err(|e| format!("frame generation fence: {e}"))?;
         Ok(repeated)
     }
 }
@@ -262,6 +256,98 @@ impl Drop for Fruc {
             if let Some(cuda) = cuda().filter(|c| !self.cuda_context.is_null() && c.current() == self.cuda_context) {
                 (cuda.destroy)(self.cuda_context);
             }
+        }
+    }
+}
+
+pub type Timed<'a> = (&'a ID3D11Texture2D, f64);
+
+struct Job {
+    before: Option<(ID3D11Texture2D, f64)>,
+    input: (ID3D11Texture2D, f64),
+    output: (ID3D11Texture2D, f64),
+    drawn: u64,
+}
+
+pub struct FrucThread {
+    jobs: Option<Sender<Job>>,
+    replies: Receiver<Result<bool, String>>,
+    thread: Option<JoinHandle<()>>,
+    fence: ID3D11Fence,
+    context: ID3D11DeviceContext4,
+    value: u64,
+}
+
+impl FrucThread {
+    pub fn start(device: &ID3D11Device, size: (u32, u32), textures: Vec<ID3D11Texture2D>, replied: impl Fn() + Send + 'static) -> Result<FrucThread, String> {
+        let (fence, context) = fence(device)?;
+        unsafe {
+            let _ = context.cast::<ID3D11Multithread>().map_err(|e| format!("frame generation needs a D3D11 device two threads can use: {e}"))?.SetMultithreadProtected(true);
+        }
+        let ((jobs, todo), (reply, replies)) = (channel::<Job>(), channel());
+        let (device, shared) = (device.clone(), fence.clone());
+        let thread = std::thread::Builder::new()
+            .name("bp-framegen".into())
+            .spawn(move || {
+                let mut fruc = match Fruc::new(&device, size, &textures, &shared) {
+                    Ok(fruc) => fruc,
+                    Err(e) => {
+                        let _ = reply.send(Err(e));
+                        return replied();
+                    }
+                };
+                let _ = reply.send(Ok(false));
+                replied();
+                for Job { before, input, output, mut drawn } in todo {
+                    let made = before
+                        .map_or(Ok(false), |(texture, ts)| {
+                            drawn += 1;
+                            fruc.process((&texture, ts), (&output.0, ts), true, drawn - 1, drawn)
+                        })
+                        .and_then(|_| fruc.process((&input.0, input.1), (&output.0, output.1), false, drawn, drawn + 1));
+                    let _ = reply.send(made);
+                    replied();
+                }
+            })
+            .map_err(|e| format!("frame generation thread: {e}"))?;
+        Ok(FrucThread { jobs: Some(jobs), replies, thread: Some(thread), fence, context, value: 0 })
+    }
+
+    pub fn process(&mut self, before: Option<Timed>, input: Timed, output: Timed) -> Result<(), String> {
+        let drawn = self.value + 1;
+        unsafe {
+            self.context.Signal(&self.fence, drawn).map_err(|e| format!("frame generation fence: {e}"))?;
+            self.context.Flush();
+        }
+        self.value = drawn + 1 + before.is_some() as u64;
+        let own = |(texture, ts): Timed| (texture.clone(), ts);
+        let job = Job { before: before.map(own), input: own(input), output: own(output), drawn };
+        self.jobs.as_ref().and_then(|jobs| jobs.send(job).ok()).ok_or_else(|| "the frame generation thread ended".into())
+    }
+
+    pub fn reply(&mut self, wait: bool) -> Option<Result<bool, String>> {
+        let ended = || Err("the frame generation thread ended".into());
+        let reply = if wait {
+            self.replies.recv().unwrap_or_else(|_| ended())
+        } else {
+            match self.replies.try_recv() {
+                Ok(reply) => reply,
+                Err(TryRecvError::Empty) => return None,
+                Err(TryRecvError::Disconnected) => ended(),
+            }
+        };
+        Some(reply.and_then(|repeated| {
+            unsafe { self.context.Wait(&self.fence, self.value) }.map_err(|e| format!("frame generation fence: {e}"))?;
+            Ok(repeated)
+        }))
+    }
+}
+
+impl Drop for FrucThread {
+    fn drop(&mut self) {
+        self.jobs = None;
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
         }
     }
 }
@@ -326,18 +412,39 @@ mod tests {
             unsafe { self.context.UpdateSubresource(tex, 0, None, px.as_ptr().cast(), w * 4, 0) };
         }
 
-        fn square(&self, tex: &ID3D11Texture2D) -> Option<f64> {
-            let (w, h) = self.size;
+        fn read<T>(&self, tex: &ID3D11Texture2D, read: impl Fn(*const u8, usize) -> T) -> T {
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
             unsafe {
                 self.context.CopyResource(&self.staging, tex);
                 self.context.Map(&self.staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped)).unwrap();
-                let row = std::slice::from_raw_parts((mapped.pData as *const u8).add(mapped.RowPitch as usize * (h / 2) as usize), (w * 4) as usize);
-                let cols: Vec<f64> = (0..w as usize).filter(|&c| row[c * 4] > 200).map(|c| c as f64).collect();
+                let got = read(mapped.pData.cast(), mapped.RowPitch as usize);
                 self.context.Unmap(&self.staging, 0);
-                (!cols.is_empty()).then(|| cols.iter().sum::<f64>() / cols.len() as f64 - 79.5)
+                got
             }
         }
+
+        fn pixels(&self, tex: &ID3D11Texture2D) -> Vec<u8> {
+            let (w, h) = (self.size.0 as usize, self.size.1 as usize);
+            self.read(tex, |at, pitch| (0..h).flat_map(|row| unsafe { std::slice::from_raw_parts(at.add(pitch * row), w * 4) }.to_vec()).collect())
+        }
+
+        fn square(&self, tex: &ID3D11Texture2D) -> Option<f64> {
+            let (w, h) = (self.size.0 as usize, self.size.1 as usize);
+            self.read(tex, |at, pitch| {
+                let row = unsafe { std::slice::from_raw_parts(at.add(pitch * (h / 2)), w * 4) };
+                let cols: Vec<f64> = (0..w).filter(|&c| row[c * 4] > 200).map(|c| c as f64).collect();
+                (!cols.is_empty()).then(|| cols.iter().sum::<f64>() / cols.len() as f64 - 79.5)
+            })
+        }
+    }
+
+    fn start(rig: &Rig, textures: &[&ID3D11Texture2D]) -> FrucThread {
+        FrucThread::start(&rig.device, rig.size, textures.iter().map(|t| (*t).clone()).collect(), || ()).unwrap()
+    }
+
+    fn make(fruc: &mut FrucThread, before: Option<Timed>, input: Timed, output: Timed) -> bool {
+        fruc.process(before, input, output).unwrap();
+        fruc.reply(true).unwrap().unwrap()
     }
 
     #[test]
@@ -351,17 +458,19 @@ mod tests {
             let frames = [texture(&rig.device, size).unwrap(), texture(&rig.device, size).unwrap()];
             let between = texture(&rig.device, size).unwrap();
             let t0 = Instant::now();
-            let mut fruc = Fruc::new(&rig.device, size.0, size.1, &[&frames[0], &frames[1], &between]).unwrap();
+            let mut fruc = start(&rig, &[&frames[0], &frames[1], &between]);
+            println!("{size:?}: session started in {:?}", t0.elapsed());
+            fruc.reply(true).unwrap().unwrap();
             println!("{size:?}: session in {:?}", t0.elapsed());
             rig.fill(&frames[1], 440);
-            fruc.process(&frames[1], 1.0, None).unwrap();
             let mut spent = Vec::new();
             for n in 2..6u32 {
                 let frame = &frames[n as usize % 2];
                 rig.fill(frame, 400 + n * 40);
                 for phase in [0.5, 0.2, 0.8] {
                     let t0 = Instant::now();
-                    let repeated = fruc.process(frame, n as f64, Some((&between, (n - 1) as f64 + phase))).unwrap();
+                    let before = (n == 2 && phase == 0.5).then_some((&frames[1], 1.0));
+                    let repeated = make(&mut fruc, before, (frame, n as f64), (&between, (n - 1) as f64 + phase));
                     let at = rig.square(&between).expect("the square is in the picture");
                     spent.push(t0.elapsed().as_secs_f64() * 1000.0);
                     let want = 400.0 + (n as f64 - 1.0 + phase) * 40.0;
@@ -373,8 +482,35 @@ mod tests {
             let frame = &frames[0];
             let noise: Vec<u8> = (0..size.0 * size.1 * 4).map(|i| (i.wrapping_mul(2654435761) >> 24) as u8).collect();
             unsafe { rig.context.UpdateSubresource(frame, 0, None, noise.as_ptr().cast(), size.0 * 4, 0) };
-            let repeated = fruc.process(frame, 6.0, Some((&between, 5.5))).unwrap();
+            let repeated = make(&mut fruc, None, (frame, 6.0), (&between, 5.5));
             println!("{size:?}: a cut repeats the earlier frame: {repeated}, square at {:?}", rig.square(&between));
+            let t0 = Instant::now();
+            drop(fruc);
+            println!("{size:?}: session ended in {:?}", t0.elapsed());
+        }
+    }
+
+    #[test]
+    #[ignore = "requires an RTX card, NvOFFRUC.dll and cudart64_110.dll"]
+    fn a_frame_given_after_a_gap_needs_a_texture_of_its_own() {
+        for own in [true, false] {
+            let rig = Rig::new((1280, 720));
+            let [a, b, between, earlier] = std::array::from_fn(|_| texture(&rig.device, rig.size).unwrap());
+            let mut fruc = start(&rig, &[&a, &b, &between, &earlier]);
+            fruc.reply(true).unwrap().unwrap();
+            rig.fill(&a, 440);
+            rig.fill(&b, 480);
+            make(&mut fruc, Some((&a, 1.0)), (&b, 2.0), (&between, 1.5));
+            let before = if own { &earlier } else { &b };
+            rig.fill(before, 600);
+            let given = rig.pixels(before);
+            rig.fill(&a, 640);
+            make(&mut fruc, Some((before, 5.0)), (&a, 6.0), (&between, 5.5));
+            assert!(rig.pixels(before) == given, "the library changed the frame it was given");
+            let at = rig.square(&between).expect("the square is in the picture");
+            let want = if own { 620.0 } else { 560.0 };
+            println!("frame 5 in a texture of its own: {own}, square at {at}");
+            assert!((at - want).abs() < 3.0, "own texture {own}: square at {at}, not {want}");
         }
     }
 
@@ -390,11 +526,11 @@ mod tests {
         let mut before = 0;
         for n in 0..24 {
             let textures = [texture(&rig.device, size).unwrap(), texture(&rig.device, size).unwrap(), texture(&rig.device, size).unwrap()];
-            let mut fruc = Fruc::new(&rig.device, size.0, size.1, &[&textures[0], &textures[1], &textures[2]]).unwrap_or_else(|e| panic!("session {n}: {e}"));
+            let mut fruc = start(&rig, &[&textures[0], &textures[1], &textures[2]]);
+            fruc.reply(true).unwrap().unwrap_or_else(|e| panic!("session {n}: {e}"));
             rig.fill(&textures[0], 400);
             rig.fill(&textures[1], 440);
-            fruc.process(&textures[0], 0.0, None).unwrap();
-            assert!(!fruc.process(&textures[1], 1.0, Some((&textures[2], 0.5))).unwrap());
+            assert!(!make(&mut fruc, Some((&textures[0], 0.0)), (&textures[1], 1.0), (&textures[2], 0.5)));
             assert!((rig.square(&textures[2]).unwrap() - 420.0).abs() < 3.0, "session {n}");
             if n == 3 {
                 before = used();

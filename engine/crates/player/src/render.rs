@@ -30,7 +30,9 @@ pub enum Msg {
     Resize(u32, u32, Option<External>, Option<Half>, Arc<ResizeReply>),
     Presenting(bool),
     PictureBack,
-    Wanted,
+    Wanted(Instant),
+    #[cfg(windows)]
+    Made,
     VrStart(Sender<Result<(), String>>),
     VrStop(Sender<Result<(), String>>),
     VrEnded,
@@ -140,12 +142,19 @@ unsafe extern "C" fn get_proc(ctx: *mut c_void, name: *const c_char) -> *mut c_v
 }
 
 #[derive(Clone, Copy)]
+enum Source {
+    Video(Option<f64>),
+    #[cfg_attr(not(windows), allow(dead_code))]
+    Generated(Instant),
+}
+
+#[derive(Clone, Copy)]
 struct Inflight {
     pbo: usize,
     fence: gl::types::GLsync,
     issued: Instant,
     render_ms: f32,
-    pts: Option<f64>,
+    source: Source,
 }
 
 struct Target {
@@ -165,7 +174,7 @@ struct Target {
 struct Done {
     t0: Instant,
     render_ms: f32,
-    pts: Option<f64>,
+    source: Source,
 }
 
 impl Target {
@@ -231,7 +240,7 @@ impl Target {
         !self.inflight.is_empty()
     }
 
-    fn readback(&mut self, ctx: *mut mpv_render_context, frames: &Frames, stats: &RenderStats, render_ms: f32, pts: Option<f64>) -> Option<Done> {
+    fn readback(&mut self, ctx: *mut mpv_render_context, frames: &Frames, stats: &RenderStats, render_ms: f32, source: Source) -> Option<Done> {
         let _gpu = self.gpu.section();
         let (fmt, ty) = self.format();
         let (rx, ry, rw, rh) = self.read;
@@ -254,7 +263,7 @@ impl Target {
                 stats.gl_error(e);
                 return None;
             }
-            return Some(Done { t0, render_ms, pts });
+            return Some(Done { t0, render_ms, source });
         }
         if self.inflight.iter().any(|f| f.pbo == self.cur) {
             self.poll(ctx, frames, stats, true);
@@ -274,7 +283,7 @@ impl Target {
                 return None;
             }
             gl::Flush();
-            self.inflight.push_back(Inflight { pbo: self.cur, fence, issued: Instant::now(), render_ms, pts });
+            self.inflight.push_back(Inflight { pbo: self.cur, fence, issued: Instant::now(), render_ms, source });
         }
         self.cur = 1 - self.cur;
         None
@@ -303,9 +312,7 @@ impl Target {
                         let slot = frames.writing();
                         ptr::copy_nonoverlapping(p, slot.as_ptr(), self.len);
                         if gl::UnmapBuffer(gl::PIXEL_PACK_BUFFER) == gl::TRUE {
-                            let dropped = frames.publish(f.pts);
-                            mpv_render_context_report_swap(ctx);
-                            stats.record(f.render_ms, ms(f.issued.elapsed()), dropped);
+                            deliver(ctx, frames, stats, f.source, f.render_ms, f.issued);
                         } else {
                             stats.gl_error(take_gl_error().unwrap_or(gl::INVALID_OPERATION));
                         }
@@ -441,7 +448,7 @@ fn run(
     ];
     let gpu = gl.gpu();
     #[cfg(windows)]
-    let mut generate = crate::windows::framegen::FrameGen::new(frame_gen, mpv.clone(), gpu, gl.angle().d3d11().clone());
+    let mut generate = crate::windows::framegen::FrameGen::new(frame_gen, mpv.clone(), gpu, gl.angle().d3d11().clone(), (*callback).clone());
     let mut ctx: *mut mpv_render_context = ptr::null_mut();
     let r = unsafe { mpv_render_context_create(&mut ctx, mpv.handle, params.as_mut_ptr()) };
     if r < 0 {
@@ -753,12 +760,15 @@ fn run(
                 }
             }
             Some(Msg::VrEnded) => {}
-            Some(Msg::Wanted) => {
+            #[cfg_attr(not(windows), allow(unused_variables))]
+            Some(Msg::Wanted(at)) => {
                 #[cfg(windows)]
                 if headset.is_none() && wanted(presenting) {
-                    generated(ctx, &mut target, &frames, &stats, &mut generate);
+                    generate.asked(at);
                 }
             }
+            #[cfg(windows)]
+            Some(Msg::Made) => {}
             Some(Msg::Stop) => break,
             None => {}
         }
@@ -787,6 +797,10 @@ fn run(
                 );
             }
         }
+        #[cfg(windows)]
+        if headset.is_none() && wanted(presenting) {
+            generated(ctx, &mut target, &frames, &stats, &mut generate);
+        }
         target.poll(ctx, &frames, &stats, false);
     }
     drop(headset);
@@ -795,13 +809,13 @@ fn run(
         mpv_render_context_set_update_callback(ctx, None, ptr::null_mut());
         mpv_render_context_free(ctx);
     }
+    #[cfg(windows)]
+    drop(generate);
     drop(target);
     #[cfg(target_os = "macos")]
     drop(apple);
     #[cfg(windows)]
     drop(dlss);
-    #[cfg(windows)]
-    drop(generate);
     drop(gl);
 }
 
@@ -851,43 +865,46 @@ fn render_one(
     }
     #[cfg(windows)]
     if !target.cfg.stamp {
-        if arrived.is_some_and(|at| !generate.frame(target.fbo, target.read, at)) {
+        if arrived.is_some_and(|at| !generate.frame(target.fbo, target.read, at, frames)) {
             unsafe { mpv_render_context_report_swap(ctx) };
             return;
         }
         generate.caught_up();
     }
-    let done = target.readback(ctx, frames, stats, ms(t0.elapsed()), pts);
+    let done = target.readback(ctx, frames, stats, ms(t0.elapsed()), Source::Video(pts));
     drop(gpu);
     publish(ctx, frames, stats, done);
 }
 
 fn publish(ctx: *mut mpv_render_context, frames: &Frames, stats: &RenderStats, done: Option<Done>) {
     if let Some(d) = done {
-        let dropped = frames.publish(d.pts);
-        unsafe { mpv_render_context_report_swap(ctx) };
-        stats.record(d.render_ms, ms(d.t0.elapsed()), dropped);
+        deliver(ctx, frames, stats, d.source, d.render_ms, d.t0);
     }
+}
+
+fn deliver(ctx: *mut mpv_render_context, frames: &Frames, stats: &RenderStats, source: Source, render_ms: f32, copied: Instant) {
+    match source {
+        Source::Video(pts) => frames.publish(pts),
+        Source::Generated(moment) => frames.queue(moment),
+    }
+    unsafe { mpv_render_context_report_swap(ctx) };
+    stats.record(render_ms, ms(copied.elapsed()), frames.dropped());
 }
 
 #[cfg(windows)]
 fn generated(ctx: *mut mpv_render_context, target: &mut Target, frames: &Frames, stats: &RenderStats, generate: &mut crate::windows::framegen::FrameGen) {
-    let t0 = Instant::now();
-    let Some(position) = generate.asked(t0) else { return };
-    if target.inflight.len() >= 2 {
-        return;
+    while generate.ready() && target.inflight.len() < 2 {
+        let t0 = Instant::now();
+        let gpu = target.gpu.section();
+        let Some(moment) = generate.draw(target.fbo, target.read) else { continue };
+        if let Some(e) = take_gl_error() {
+            stats.gl_error(e);
+            return;
+        }
+        let done = target.readback(ctx, frames, stats, ms(t0.elapsed()), Source::Generated(moment));
+        drop(gpu);
+        publish(ctx, frames, stats, done);
     }
-    let gpu = target.gpu.section();
-    if !generate.picture(position, target.fbo, target.read, t0) {
-        return;
-    }
-    if let Some(e) = take_gl_error() {
-        stats.gl_error(e);
-        return;
-    }
-    let done = target.readback(ctx, frames, stats, ms(t0.elapsed()), None);
-    drop(gpu);
-    publish(ctx, frames, stats, done);
 }
 
 fn feed(h: &mut Headset, ctx: *mut mpv_render_context, target: &mut Target, frames: &Frames, stats: &RenderStats) -> bool {
@@ -904,7 +921,7 @@ fn feed(h: &mut Headset, ctx: *mut mpv_render_context, target: &mut Target, fram
         stats.render_error();
         return true;
     }
-    target.readback(ctx, frames, stats, ms(t0.elapsed()), None);
+    target.readback(ctx, frames, stats, ms(t0.elapsed()), Source::Video(None));
     true
 }
 
@@ -1099,11 +1116,11 @@ mod tests {
                     pbos: [3, 4], cur: 0, inflight: VecDeque::new(), gpu: Gpu::none(),
                 };
                 if fault <= 1 {
-                    target.readback(ptr::null_mut(), &frames, &stats, 0.0, None);
+                    target.readback(ptr::null_mut(), &frames, &stats, 0.0, Source::Video(None));
                 } else {
                     target.inflight.push_back(Inflight {
                         pbo: 0, fence: ptr::null_mut(),
-                        issued: Instant::now() - Duration::from_secs(1), render_ms: 0.0, pts: None,
+                        issued: Instant::now() - Duration::from_secs(1), render_ms: 0.0, source: Source::Video(None),
                     });
                     target.poll(ptr::null_mut(), &frames, &stats, false);
                 }
