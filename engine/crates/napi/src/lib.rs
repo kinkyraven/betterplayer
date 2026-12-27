@@ -95,6 +95,16 @@ pub struct EnhanceOptions {
 }
 
 #[napi(object)]
+pub struct SwitchedOff {
+    pub id: u32,
+    #[napi(ts_type = "'dlss' | 'frameGen'")]
+    pub feature: String,
+    #[napi(ts_type = "'slow' | 'failed' | 'restart'")]
+    pub cause: String,
+    pub detail: String,
+}
+
+#[napi(object)]
 pub struct EnhanceState {
     pub upscaler: String,
     pub upscaling: bool,
@@ -106,6 +116,7 @@ pub struct EnhanceState {
     pub frame_gen: bool,
     pub target_fps: f64,
     pub reason: Option<String>,
+    pub switched_off: Option<SwitchedOff>,
 }
 
 fn parse_dlss(d: DlssOptions) -> std::result::Result<bp_player::DlssOptions, String> {
@@ -2804,6 +2815,12 @@ impl Engine {
     pub fn enhance_state(&self) -> EnhanceState {
         let s = self.inner.player.enhance_state();
         EnhanceState {
+            switched_off: s.switched_off.map(|off| SwitchedOff {
+                id: off.id,
+                feature: off.feature.into(),
+                cause: off.why.as_str().into(),
+                detail: off.detail,
+            }),
             upscaler: s.upscaler.as_str().to_string(),
             upscaling: s.upscaling,
             factor: s.factor,

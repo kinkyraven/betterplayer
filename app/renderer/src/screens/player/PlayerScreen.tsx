@@ -20,6 +20,7 @@ import { DomColumn } from '@/screens/dom/DomColumn'
 import { useTracking } from '@/state/tracking'
 import { SCREEN_LABEL, useUi } from '@/state/ui'
 import { CensorToast } from './CensorToast'
+import { SwitchedOffToast } from './SwitchedOffToast'
 import { ControlBar } from './ControlBar'
 import { EndGrid } from './EndGrid'
 import { InHeadset } from './InHeadset'
@@ -117,6 +118,7 @@ export function PlayerScreen() {
       <InHeadset />
       <CrosshairToast />
       <CensorToast />
+      <SwitchedOffToast />
       {!path && (
         <div className="pempty">
           <span className="faint">{t('player.empty.nothingPlaying')}</span>

@@ -22,7 +22,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 pub use audio::{AudioDevice, AudioEvent, AudioOut};
-pub use enhance::{DlssOptions, DlssRate, EnhanceCapabilities, EnhanceOptions, EnhanceState, GuideQuality, ModelPreset, NrPreset, NrStyle, Upscaler};
+pub use enhance::{DlssOptions, DlssRate, EnhanceCapabilities, EnhanceOptions, EnhanceState, GuideQuality, ModelPreset, NrPreset, NrStyle, OffReason, SwitchedOff, Upscaler};
 pub use frames::{Acquired, External, FrameSlot, FrameTap};
 pub use matte::{Matte, MatteSource, VrCensor};
 pub use render::Half;

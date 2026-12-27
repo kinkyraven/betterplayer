@@ -23,6 +23,7 @@ import { TvTileOptions } from '@/screens/tv/TvTileOptions'
 import { TvToast } from '@/screens/tv/TvToast'
 import { HoldToast } from './HoldToast'
 import { VrErrorToast, VrOffer } from '@/screens/player/InHeadset'
+import { SwitchedOffToast } from '@/screens/player/SwitchedOffToast'
 import { TvTopBar } from '@/screens/tv/TvTopBar'
 import { useUi } from '@/state/ui'
 import { useVr } from '@/state/vr'
@@ -187,6 +188,7 @@ export function MediaCentreShell() {
       {!stage && path && <TvNowPlayingBar />}
       {!inHeadset && <TvHints context={hint} />}
       <TvToast />
+      {stage && <SwitchedOffToast tv />}
       <HoldToast />
       <VrErrorToast />
       <VrOffer />

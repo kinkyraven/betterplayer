@@ -5,7 +5,7 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::enhance::{DlssRequest, DlssShared};
+use crate::enhance::{DlssRequest, DlssShared, OffReason, SwitchedOff};
 use crate::mpv::Jump;
 use crate::render::Msg;
 use crate::windows::dlss5::{self, Session, SessionControl, VideoHeader};
@@ -370,6 +370,7 @@ pub(crate) struct DlssRender {
     surfaces: Surfaces,
     worker: Option<Worker>,
     failure: Option<String>,
+    switched_off: Option<SwitchedOff>,
     pixels: PixelBuffer,
     capture: Option<Capture>,
     flight: Flight,
@@ -396,7 +397,7 @@ impl DlssRender {
         Self {
             shared, wake, host: dlss5::available(), request: DlssRequest::default(),
             changed_at: Instant::now(), surfaces: Surfaces::new(), worker: None,
-            failure: None, pixels: PixelBuffer::default(), capture: None, flight: Flight::default(), pace: Pace::default(),
+            failure: None, switched_off: None, pixels: PixelBuffer::default(), capture: None, flight: Flight::default(), pace: Pace::default(),
             picture_lag, lag: 0.0, jump, jumped: None, sought: None, rushed: false, last: None, owed: None, completed: None, unshown: false, came: None, frame: None, hidden: None, rested: false, show: false,
         }
     }
@@ -406,6 +407,7 @@ impl DlssRender {
         if shared.request == self.request {
             shared.factor = factor;
             shared.reason = reason;
+            shared.switched_off = self.switched_off.clone().filter(|_| self.failure.is_some());
         }
     }
 
@@ -453,7 +455,12 @@ impl DlssRender {
     }
 
     fn fail(&mut self, reason: String) {
+        self.switch_off(Some(OffReason::Failed), reason);
+    }
+
+    fn switch_off(&mut self, why: Option<OffReason>, reason: String) {
         self.cancel();
+        self.switched_off = why.map(|why| SwitchedOff::new("dlss", why, &reason));
         self.failure = Some(reason.clone());
         self.report(0.0, Some(reason));
     }
@@ -466,7 +473,7 @@ impl DlssRender {
         }
         self.flight.due(Some(at));
         if self.pace.judged(at).is_some_and(|share| share < KEEPS_UP) {
-            self.fail("DLSS cannot keep up with this video's frame rate; using Sharp. Turn DLSS off and on to retry".into());
+            self.switch_off(Some(OffReason::TooSlow), "DLSS cannot keep up with this video's frame rate; using Sharp. Turn DLSS off and on to retry".into());
         }
     }
 
@@ -553,7 +560,7 @@ impl DlssRender {
                 Err(mpsc::TryRecvError::Disconnected) => {
                     let unexpected = !worker.stopping;
                     self.worker = None;
-                    if unexpected { self.worker_failed("DLSS worker stopped; using Sharp".into()); }
+                    if unexpected { self.worker_failed("DLSS worker stopped".into()); }
                     break;
                 }
             }
@@ -593,7 +600,7 @@ impl DlssRender {
         };
         let header = match header {
             Ok(header) => header,
-            Err(error) => { self.fail(error); return Draw::Target; }
+            Err(error) => { self.switch_off(None, error); return Draw::Target; }
         };
         let (w, h) = header.input;
         if self.worker.is_none() && self.changed_at.elapsed() >= DEBOUNCE {
@@ -624,10 +631,10 @@ impl DlssRender {
     }
 
     fn advance(&mut self) -> Result<(), String> {
-        if self.owed.is_some_and(|since| since.elapsed() >= STUCK) { return Err("DLSS stopped answering; using Sharp".into()); }
+        if self.owed.is_some_and(|since| since.elapsed() >= STUCK) { return Err("DLSS stopped answering".into()); }
         if let Some(capture) = &self.capture {
             if !capture.poll()? { return Ok(()); }
-            let input = self.worker.as_ref().and_then(|w| w.input.as_ref()).ok_or("DLSS worker queue unavailable; using Sharp")?;
+            let input = self.worker.as_ref().and_then(|w| w.input.as_ref()).ok_or("DLSS worker queue unavailable")?;
             let mut pixels = input.spare();
             self.pixels.read(&mut pixels)?;
             input.send(InputFrame { serial: capture.serial, pixels });
@@ -829,6 +836,7 @@ mod tests {
                 let after = over.expect("it never keeps up again") - start as f64 / fps as f64;
                 assert!(after <= 2.0 * WINDOW.as_secs_f64() + 0.1, "{fps} fps from picture {start}: {after} s");
                 assert!(render.failure.as_deref().is_some_and(|f| f.contains("cannot keep up")));
+                assert_eq!(render.switched_off.as_ref().unwrap().why, OffReason::TooSlow);
             }
             let (mut render, events, _wakes) = playing();
             let over = play(&mut render, &events, from, fps, 14, |n| n % 3 != 0).expect("it never keeps up");
@@ -1116,6 +1124,11 @@ mod tests {
             assert_eq!(render.next_wake(true), None);
         }
         assert_eq!(shared.lock().unwrap().reason.as_deref(), Some("unsupported model"));
+        let told = shared.lock().unwrap().switched_off.clone().unwrap();
+        assert_eq!((told.why, told.detail.as_str()), (OffReason::Failed, "unsupported model"));
+        *shared.lock().unwrap() = DlssShared { request: wanted, ..Default::default() };
+        assert_eq!(render.prepare(1280, 720), Draw::Target);
+        assert_eq!(shared.lock().unwrap().switched_off, Some(told), "the same switch off");
         shared.lock().unwrap().request.options.input_height = 480;
         assert_eq!(render.prepare(1280, 720), Draw::Target);
         assert!(render.failure.is_none());
@@ -1169,6 +1182,21 @@ mod tests {
     }
 
     #[test]
+    fn a_size_with_nothing_for_dlss_to_do_is_not_told_as_switched_off() {
+        for size in [(0, 0), (64, 36)] {
+            let wanted = request((1280, 720), size);
+            let shared = Arc::new(Mutex::new(DlssShared { request: wanted, ..Default::default() }));
+            let (wake, _) = mpsc::channel();
+            let mut render = DlssRender::new(shared.clone(), wake, Arc::default(), Arc::default());
+            render.host = Ok(std::path::PathBuf::from("unused-test-host"));
+            assert_eq!(render.prepare(size.0, size.1), Draw::Target);
+            let shared = shared.lock().unwrap();
+            assert!(shared.reason.is_some());
+            assert_eq!(shared.switched_off, None);
+        }
+    }
+
+    #[test]
     fn showing_the_window_again_retries_a_failure_once() {
         let wanted = request((1280, 720), (2560, 1440));
         let shared = Arc::new(Mutex::new(DlssShared { request: wanted, ..Default::default() }));
@@ -1183,6 +1211,7 @@ mod tests {
         assert_eq!(render.prepare(2560, 1440), Draw::Target);
         assert!(render.failure.is_none());
         assert!(render.next_wake(true).is_some_and(|d| d > Duration::ZERO), "the retry is debounced");
+        assert_eq!(shared.lock().unwrap().switched_off, None, "on again until it fails again");
         render.fail("DLSS cannot keep up".into());
         for _ in 0..10 { assert_eq!(render.prepare(2560, 1440), Draw::Target); }
         assert!(render.failure.is_some() && render.worker.is_none(), "one try per show");

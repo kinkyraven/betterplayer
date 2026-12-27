@@ -7,7 +7,7 @@ use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11Texture2D};
 
 use super::egl::{D3dImage, Gpu};
 use super::fruc::{self, FrucThread};
-use crate::enhance::FrameGenShared;
+use crate::enhance::{FrameGenShared, OffReason, SwitchedOff};
 use crate::frames::{Frames, Made};
 use crate::mpv::Mpv;
 use crate::render::Msg;
@@ -273,7 +273,7 @@ impl FrameGen {
         at.duration_since(self.epoch).as_secs_f64()
     }
 
-    fn report(&mut self, active: bool, reason: Option<String>) {
+    fn report(&mut self, active: bool, off: Option<SwitchedOff>) {
         self.making = active;
         let lag = if active {
             self.lag.measured(self.timeline.pace.interval.unwrap_or(0.0) + self.extra.unwrap_or(0.0))
@@ -285,12 +285,17 @@ impl FrameGen {
         let mut shared = self.shared.lock().unwrap();
         if shared.target_fps == self.target_fps {
             shared.active = active;
-            shared.reason = reason;
+            shared.reason = off.as_ref().map(|off| off.detail.clone());
+            shared.switched_off = off;
         }
     }
 
     fn fail(&mut self, reason: String) {
-        self.stop(Some(reason.clone()));
+        self.switch_off(OffReason::Failed, reason);
+    }
+
+    fn switch_off(&mut self, why: OffReason, reason: String) {
+        self.stop(Some(SwitchedOff::new("frameGen", why, &reason)));
         self.failure = Some(reason);
     }
 
@@ -304,10 +309,10 @@ impl FrameGen {
         }
     }
 
-    fn stop(&mut self, reason: Option<String>) {
+    fn stop(&mut self, off: Option<SwitchedOff>) {
         (self.session, self.request, self.job, self.ready) = (None, None, None, None);
         self.timeline.pace.forget();
-        self.report(false, reason);
+        self.report(false, off);
     }
 
     pub fn restart(&mut self) {
@@ -348,7 +353,7 @@ impl FrameGen {
                 return true;
             }
             if SESSIONS.fetch_add(1, Ordering::Relaxed) >= MAX_SESSIONS {
-                self.fail("frame generation is off until the app is restarted".into());
+                self.switch_off(OffReason::UntilRestart, "frame generation is off until the app is restarted".into());
                 return true;
             }
             match Session::new(self.gpu, &self.device, size, self.wake.clone()) {
@@ -372,7 +377,7 @@ impl FrameGen {
         if pair && self.making && self.timeline.kept_up(per_pair(self)).is_some_and(|share| share < KEEPS_UP) {
             self.rate /= 2.0;
             if per_pair(self) < NEED {
-                self.fail("frame generation cannot keep up at this size".into());
+                self.switch_off(OffReason::TooSlow, "frame generation cannot keep up at this size".into());
                 return true;
             }
         }

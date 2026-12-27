@@ -1,0 +1,27 @@
+.off-toast {
+  position: absolute; top: 60px; right: 16px; z-index: 30; width: 280px; max-width: calc(100% - 32px); cursor: default;
+  border-radius: 12px; background: var(--popover); backdrop-filter: var(--blur); -webkit-backdrop-filter: var(--blur);
+  box-shadow: var(--shadow); font-size: 13px;
+  transition: opacity var(--t-ui) var(--ease), transform var(--t-ui) var(--ease), visibility 0s;
+}
+.stage:has(.psheet) .off-toast { right: 392px; max-width: calc(100% - 408px); }
+.off-toast.gone { opacity: 0; visibility: hidden; transform: translateY(-8px); pointer-events: none; transition-delay: 0s, 0s, var(--t-ui); }
+.off-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 6px 6px 6px 14px; font-weight: 500; }
+.off-title { display: flex; align-items: center; gap: 6px; flex: 1; min-width: 0; min-height: 32px; text-align: left; cursor: default; }
+.off-title svg { width: 14px; height: 14px; flex: none; color: var(--text-3); transition: transform var(--t-ui) var(--ease); }
+.off-toast.open .off-title svg { transform: rotate(180deg); }
+.off-more { display: grid; grid-template-rows: 0fr; transition: grid-template-rows var(--t-ui) var(--ease); }
+.off-more > div { overflow: hidden; min-height: 0; visibility: hidden; transition: visibility var(--t-ui); }
+.off-toast.open .off-more { grid-template-rows: 1fr; }
+.off-toast.open .off-more > div { visibility: visible; }
+.off-more p { margin: 0; padding: 0 14px 12px; color: var(--text-2); font-size: 12.5px; }
+.off-more p.faint { margin-top: -6px; color: var(--text-3); font-size: 12px; overflow-wrap: anywhere; }
+.tv .off-toast { top: 120px; right: 64px; width: 440px; border-radius: 16px; font-size: 20px; background: var(--bg-2); backdrop-filter: none; -webkit-backdrop-filter: none; }
+.tv:has(.tv-sheet) .off-toast { right: auto; left: 64px; }
+.tv .off-head { padding: 16px 24px 8px; }
+.tv .off-more p { padding: 0 24px 18px; font-size: 16px; }
+.tv .off-more p.faint { margin-top: -10px; font-size: 14px; }
+@media (prefers-reduced-motion: reduce) {
+  .off-toast.gone { transform: none; }
+  .off-more, .off-title svg { transition: none; }
+}

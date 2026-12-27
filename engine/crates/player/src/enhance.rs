@@ -1,4 +1,5 @@
 use crate::mpv::Mpv;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -270,6 +271,43 @@ impl EnhanceCapabilities {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SwitchedOff {
+    pub id: u32,
+    pub feature: &'static str,
+    pub why: OffReason,
+    pub detail: String,
+}
+
+impl SwitchedOff {
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) fn new(feature: &'static str, why: OffReason, detail: &str) -> SwitchedOff {
+        static LAST: AtomicU32 = AtomicU32::new(0);
+        static RESTART: OnceLock<u32> = OnceLock::new();
+        let next = || LAST.fetch_add(1, Ordering::Relaxed) + 1;
+        let id = if why == OffReason::UntilRestart { *RESTART.get_or_init(next) } else { next() };
+        SwitchedOff { id, feature, why, detail: detail.into() }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(windows), allow(dead_code))]
+pub enum OffReason {
+    TooSlow,
+    Failed,
+    UntilRestart,
+}
+
+impl OffReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            OffReason::TooSlow => "slow",
+            OffReason::Failed => "failed",
+            OffReason::UntilRestart => "restart",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct EnhanceState {
     pub upscaler: Upscaler,
@@ -280,6 +318,7 @@ pub struct EnhanceState {
     pub frame_gen: bool,
     pub target_fps: f64,
     pub reason: Option<String>,
+    pub switched_off: Option<SwitchedOff>,
 }
 
 const VSR_MAX_SOURCE_ROWS: u32 = 1440;
@@ -344,6 +383,7 @@ pub(crate) struct DlssShared {
     pub request: DlssRequest,
     pub factor: f64,
     pub reason: Option<String>,
+    pub switched_off: Option<SwitchedOff>,
 }
 
 #[derive(Default)]
@@ -351,6 +391,7 @@ pub(crate) struct FrameGenShared {
     pub target_fps: f64,
     pub active: bool,
     pub reason: Option<String>,
+    pub switched_off: Option<SwitchedOff>,
 }
 
 pub struct Enhance {
@@ -561,6 +602,7 @@ impl Enhance {
             frame_gen: frame_gen.active,
             target_fps: self.options.target_fps.unwrap_or(0.0),
             reason,
+            switched_off: if self.options.upscaler == Upscaler::Dlss { dlss.switched_off.clone() } else { frame_gen.switched_off.clone() },
         }
     }
 }
@@ -732,6 +774,12 @@ mod tests {
         e.frame_gen.lock().unwrap().active = false;
         e.frame_gen.lock().unwrap().reason = Some("this GPU has no optical flow".into());
         assert_eq!(e.state().reason.as_deref(), Some("this GPU has no optical flow"));
+        let failed = SwitchedOff::new("frameGen", OffReason::Failed, "NvOFFRUCProcess failed with code 5");
+        e.frame_gen.lock().unwrap().switched_off = Some(failed.clone());
+        e.options.upscaler = Upscaler::Rtx;
+        e.source = (3840, 2160);
+        assert!(e.state().reason.unwrap().starts_with("RTX Video"));
+        assert_eq!(e.state().switched_off, Some(failed));
         e.vr = true;
         assert_eq!(e.frame_gen_target(), 0.0);
         e.vr = false;
@@ -739,6 +787,19 @@ mod tests {
         e.dlss.lock().unwrap().factor = 1.5;
         assert_eq!(e.frame_gen_target(), 0.0);
         assert_eq!(e.state().reason.as_deref(), Some("frame generation is off with DLSS 5"));
+        assert_eq!(e.state().switched_off, None, "DLSS is what is picked, and it runs");
+        let slow = SwitchedOff::new("dlss", OffReason::TooSlow, "");
+        e.dlss.lock().unwrap().switched_off = Some(slow.clone());
+        assert_eq!(e.state().switched_off, Some(slow));
+    }
+
+    #[test]
+    fn each_switch_off_has_its_own_number_but_until_the_restart_has_one() {
+        let id = |why| SwitchedOff::new("frameGen", why, "").id;
+        let (first, restart) = (id(OffReason::TooSlow), id(OffReason::UntilRestart));
+        assert!(first < restart);
+        assert!(restart < id(OffReason::TooSlow));
+        assert_eq!(id(OffReason::UntilRestart), restart);
     }
 
     #[test]
