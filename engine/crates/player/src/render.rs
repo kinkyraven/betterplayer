@@ -441,6 +441,8 @@ pub fn spawn(
     let (startup, starting) = Startup::new();
     #[cfg(any(target_os = "macos", windows))]
     let wake = tx.clone();
+    #[cfg(windows)]
+    let (picture_lag, jump) = (mpv.picture_lag.clone(), mpv.jump.clone());
 
     let handle = thread::Builder::new()
         .name("bp-render".into())
@@ -459,7 +461,7 @@ pub fn spawn(
                 #[cfg(target_os = "macos")]
                 crate::macos::Upscaler::new(apple, wake),
                 #[cfg(windows)]
-                crate::windows::dlss::DlssRender::new(dlss, wake),
+                crate::windows::dlss::DlssRender::new(dlss, wake, picture_lag, jump),
                 #[cfg(windows)]
                 frame_gen,
             )
@@ -617,7 +619,7 @@ fn run(
                         #[cfg(windows)]
                         {
                             let _gpu = gpu.section();
-                            dlss.new_frame();
+                            dlss.new_frame(since);
                             if !mpv.picture_ready.load(Ordering::Relaxed) {
                                 generate.restart();
                             }
@@ -751,6 +753,8 @@ fn run(
                 });
                 drop(old);
                 if !applied { continue; }
+                #[cfg(windows)]
+                dlss.resized();
                 if wanted(presenting) && headset.is_none() {
                     render_one(
                         ctx,
@@ -920,7 +924,13 @@ fn render_one(
     #[cfg(target_os = "macos")]
     let redirect = apple.prepare();
     #[cfg(windows)]
-    let (redirect, ready) = match if target.cfg.stamp { Draw::Target } else { dlss.prepare(target.w, target.h) } {
+    let draw = if target.cfg.stamp { Draw::Target } else { dlss.prepare(target.w, target.h) };
+    #[cfg(windows)]
+    if draw != Draw::Target {
+        generate.settle();
+    }
+    #[cfg(windows)]
+    let (redirect, ready) = match draw {
         Draw::Target => (None, false),
         Draw::Input(fbo, w, h) => (Some((fbo, w, h)), false),
         Draw::Ready => (None, true),

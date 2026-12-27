@@ -400,6 +400,7 @@ impl Player {
                     let framedrop = mpv.get_string("framedrop").unwrap_or_default();
                     let (mut idle, mut speed) = (true, 1.0);
                     let mut late = 0.0;
+                    let mut moving = false;
                     while !stop.load(Ordering::Relaxed) {
                         let now_in_vr = vr.lock().unwrap().as_ref().is_some_and(|s| s.active);
                         if now_in_vr != in_vr {
@@ -417,6 +418,8 @@ impl Player {
                                 emit(PlayerEvent::EndFile { error });
                             }
                             Event::FileLoaded => {
+                                moving = moving_picture(&mpv);
+                                *mpv.jump.lock().unwrap() = mpv::Jump { at: Some(std::time::Instant::now()), over: false };
                                 portals::restarted(in_headset(&vr));
                                 if std::mem::take(&mut behind).tripped {
                                     let _ = mpv.set_property("framedrop", &framedrop);
@@ -431,10 +434,12 @@ impl Player {
                                 emit(PlayerEvent::FileLoaded)
                             }
                             Event::Seek => {
+                                *mpv.jump.lock().unwrap() = mpv::Jump { at: Some(std::time::Instant::now()), over: false };
                                 behind.reset();
                                 emit(PlayerEvent::Seek)
                             }
                             Event::PlaybackRestart => {
+                                mpv.jump.lock().unwrap().over = true;
                                 behind.reset();
                                 emit(PlayerEvent::PlaybackRestart)
                             }
@@ -445,11 +450,12 @@ impl Player {
                                         push_log(&log, "decoding is slower than real time: frame dropping off for this file".into());
                                         let _ = mpv.set_property("framedrop", "no");
                                     }
-                                    let now_late = picture_lag(late, f64::from_bits(mpv.picture_lag.load(Ordering::Relaxed)), speed);
+                                    let held = if moving { f64::from_bits(mpv.picture_lag.load(Ordering::Relaxed)) } else { 0.0 };
+                                    let now_late = picture_lag(late, held, speed);
                                     if now_late != late {
                                         late = now_late;
                                         if let Err(e) = mpv.set_property("audio-delay", &format!("{late:.4}")) {
-                                            push_log(&log, format!("audio delay for frame generation: {e}"));
+                                            push_log(&log, format!("audio delay for a late picture: {e}"));
                                         }
                                     }
                                     emit(PlayerEvent::TimePos(if idle { t } else { (t - late).max(0.0) }));
@@ -933,6 +939,10 @@ impl Drop for Player {
     }
 }
 
+fn moving_picture(mpv: &Mpv) -> bool {
+    mpv.get_flag("current-tracks/video/image") == Some(false)
+}
+
 fn picture_lag(applied: f64, late: f64, speed: f64) -> f64 {
     let lag = late * speed;
     if lag > 0.0 && (lag - applied).abs() < 0.002 { applied } else { lag }
@@ -1039,6 +1049,63 @@ mod tests {
         assert_eq!(picture_lag(1.0 / 24.0, 1.0 / 24.0 + 0.0008, 1.0), 1.0 / 24.0, "the measured interval moves a little");
         assert_eq!(picture_lag(1.0 / 24.0, 1.0 / 30.0, 1.0), 1.0 / 30.0, "another file");
         assert_eq!(picture_lag(1.0 / 24.0, 0.0, 1.0), 0.0, "generation stopped");
+    }
+
+    fn media(name: &str) -> (std::path::PathBuf, [String; 3]) {
+        let dir = std::env::temp_dir().join(format!("bp-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut y4m = b"YUV4MPEG2 W16 H16 F25:1 Ip A1:1 C420jpeg\n".to_vec();
+        for _ in 0..100 {
+            y4m.extend_from_slice(b"FRAME\n");
+            y4m.extend_from_slice(&[128; 16 * 16 * 3 / 2]);
+        }
+        let mut wav = b"RIFF\xa4\xfa\x00\x00WAVEfmt \x10\0\0\0\x01\0\x01\0\x40\x1f\0\0\x80\x3e\0\0\x02\0\x10\0data\x80\xfa\0\0".to_vec();
+        wav.resize(44 + 4 * 16000, 0);
+        let bmp = b"BM\x3a\0\0\0\0\0\0\0\x36\0\0\0\x28\0\0\0\x01\0\0\0\x01\0\0\0\x01\0\x18\0\0\0\0\0\x04\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\xff\xff\xff\0";
+        for (file, bytes) in [("video.y4m", &y4m[..]), ("sound.wav", &wav), ("covered.wav", &wav), ("covered.bmp", bmp)] {
+            std::fs::write(dir.join(file), bytes).unwrap();
+        }
+        let files = ["video.y4m", "sound.wav", "covered.wav"].map(|file| dir.join(file).to_string_lossy().into_owned());
+        (dir, files)
+    }
+
+    #[test]
+    fn only_a_video_counts_as_a_moving_picture() {
+        let mpv = Mpv::create().unwrap();
+        for (key, value) in [("vo", "null"), ("ao", "null"), ("idle", "yes"), ("cover-art-auto", "exact")] {
+            mpv.set_option(key, value).unwrap();
+        }
+        mpv.initialize().unwrap();
+        let (dir, [video, sound, covered]) = media("moving");
+        for (file, vid, moving) in [(&video, "1", true), (&sound, "no", false), (&covered, "1", false), (&video, "1", true)] {
+            mpv.command(&["loadfile", file]).unwrap();
+            let by = std::time::Instant::now() + Duration::from_secs(10);
+            while !matches!(mpv.wait_event(0.1), Event::FileLoaded) {
+                assert!(std::time::Instant::now() < by, "{file} did not load");
+            }
+            assert_eq!(mpv.get_string("vid").as_deref(), Some(vid), "{file}");
+            assert_eq!(moving_picture(&mpv), moving, "{file}");
+        }
+        drop(mpv);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn sound_without_a_video_is_not_delayed() {
+        let (tx, positions) = std::sync::mpsc::channel();
+        let options = PlayerOptions { mpv_options: vec![("ao".into(), "null".into())], ..PlayerOptions::default() };
+        let player = Player::new(2, 2, options, Some(Arc::new(move |e| {
+            if let PlayerEvent::TimePos(t) = e { let _ = tx.send(t); }
+        }))).unwrap();
+        let (dir, [_, sound, _]) = media("sound");
+        player.load(&sound, None).unwrap();
+        player.mpv.picture_lag.store(0.5f64.to_bits(), Ordering::Relaxed);
+        player.play().unwrap();
+        while positions.recv_timeout(Duration::from_secs(10)).expect("it plays") < 0.2 {}
+        assert_eq!(player.mpv.get_double("audio-delay"), Some(0.0));
+        assert_ne!(player.mpv.picture_lag.load(Ordering::Relaxed), 0);
+        drop(player);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

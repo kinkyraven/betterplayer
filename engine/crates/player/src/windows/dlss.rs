@@ -1,9 +1,12 @@
+use std::collections::VecDeque;
 use std::ptr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::enhance::{DlssRequest, DlssShared};
+use crate::mpv::Jump;
 use crate::render::Msg;
 use crate::windows::dlss5::{self, Session, SessionControl, VideoHeader};
 
@@ -16,7 +19,16 @@ pub(crate) enum Draw {
 }
 
 const DEBOUNCE: Duration = Duration::from_millis(400);
-const BEHIND_LIMIT: Duration = Duration::from_secs(1);
+const IN_FLIGHT: usize = 2;
+const WINDOW: u32 = 48;
+const KEEPS_UP: f64 = 0.75;
+const UNCOUNTED: u32 = 24;
+const PAUSE: Duration = Duration::from_millis(500);
+const STUCK: Duration = Duration::from_secs(1);
+const SEEK_POLL: Duration = Duration::from_millis(20);
+const MEASURED: usize = 24;
+const LASTING: usize = 12 * MEASURED;
+const LAG_STEP: f64 = 0.015;
 
 const HIDDEN_LIMIT: Duration = Duration::from_secs(30);
 
@@ -149,15 +161,15 @@ impl Capture {
     }
 
     fn poll(&self) -> Result<bool, String> {
-        if self.started.elapsed() >= Duration::from_secs(2) {
-            return Err("DLSS GPU readback timed out".into());
-        }
-        unsafe {
-            match gl::ClientWaitSync(self.fence, 0, 0) {
-                gl::TIMEOUT_EXPIRED => Ok(false),
-                gl::ALREADY_SIGNALED | gl::CONDITION_SATISFIED => Ok(true),
-                _ => Err("DLSS GPU readback failed".into()),
-            }
+        Self::finished(unsafe { gl::ClientWaitSync(self.fence, 0, 0) }, self.started.elapsed())
+    }
+
+    fn finished(fence: gl::types::GLenum, age: Duration) -> Result<bool, String> {
+        match fence {
+            gl::ALREADY_SIGNALED | gl::CONDITION_SATISFIED => Ok(true),
+            gl::TIMEOUT_EXPIRED if age < STUCK => Ok(false),
+            gl::TIMEOUT_EXPIRED => Err("DLSS GPU readback timed out".into()),
+            _ => Err("DLSS GPU readback failed".into()),
         }
     }
 }
@@ -264,24 +276,85 @@ impl Drop for Worker {
     fn drop(&mut self) { self.cancel(); }
 }
 
+#[derive(Clone, Copy)]
+struct Picture { serial: u64, came: Option<Instant> }
+
 #[derive(Default)]
 struct Flight {
     serial: u64,
-    pending: Option<u64>,
-    completed: Option<u64>,
+    drawn: bool,
+    came: Option<Instant>,
+    waiting: Option<Picture>,
+    out: VecDeque<Picture>,
 }
 
 impl Flight {
-    fn advance(&mut self) -> bool {
-        self.serial = self.serial.wrapping_add(1);
-        self.completed = None;
-        self.pending.take().is_some()
+    fn due(&mut self, came: Option<Instant>) {
+        (self.drawn, self.came) = (false, came);
     }
-    fn complete(&mut self, serial: u64) -> bool {
-        if self.pending != Some(serial) || self.serial != serial { return false; }
-        self.pending = None;
-        self.completed = Some(serial);
-        true
+
+    fn drew(&mut self) {
+        self.serial = self.serial.wrapping_add(1);
+        self.drawn = true;
+        self.waiting = Some(Picture { serial: self.serial, came: self.came.take() });
+    }
+
+    fn next(&mut self) -> Option<Picture> {
+        let picture = if self.out.len() < IN_FLIGHT { self.waiting.take() } else { None };
+        self.out.extend(picture);
+        picture
+    }
+
+    fn complete(&mut self, serial: u64) -> Option<Picture> {
+        let at = self.out.iter().position(|p| p.serial == serial)?;
+        self.out.drain(..=at).last()
+    }
+
+    fn settled(&self) -> bool {
+        self.drawn && self.waiting.is_none() && self.out.is_empty()
+    }
+
+    fn clear(&mut self) {
+        *self = Flight { serial: self.serial, ..Default::default() };
+    }
+}
+
+#[derive(Default)]
+struct Pace {
+    uncounted: u32,
+    came: u32,
+    shown: u32,
+    delays: Vec<f64>,
+}
+
+impl Pace {
+    fn counts(&mut self) -> bool {
+        let counts = self.uncounted >= UNCOUNTED;
+        if counts { self.came += 1 } else { self.uncounted += 1 }
+        counts
+    }
+
+    fn judged(&mut self) -> Option<f64> {
+        if self.came < WINDOW { return None; }
+        Some(std::mem::take(&mut self.shown) as f64 / std::mem::take(&mut self.came) as f64)
+    }
+
+    fn showed(&mut self, delay: f64, applied: f64) -> Option<f64> {
+        self.shown += 1;
+        self.delays.push(delay);
+        if self.delays.len() % MEASURED != 0 { return None; }
+        let median = |delays: &[f64]| {
+            let mut delays = delays.to_vec();
+            delays.sort_by(f64::total_cmp);
+            delays[delays.len() / 2]
+        };
+        let off = |delay: f64| applied == 0.0 || (delay - applied).abs() > LAG_STEP;
+        if !off(median(&self.delays[self.delays.len() - MEASURED..])) {
+            self.delays.clear();
+            return None;
+        }
+        if applied != 0.0 && self.delays.len() < LASTING { return None; }
+        Some(median(&std::mem::take(&mut self.delays))).filter(|delay| off(*delay))
     }
 }
 
@@ -297,20 +370,31 @@ pub(crate) struct DlssRender {
     pixels: PixelBuffer,
     capture: Option<Capture>,
     flight: Flight,
-    behind_since: Option<Instant>,
+    pace: Pace,
+    picture_lag: Arc<AtomicU64>,
+    lag: f64,
+    jump: Arc<Mutex<Jump>>,
+    jumped: Option<Instant>,
+    sought: Option<Instant>,
+    rushed: bool,
+    last: Option<Instant>,
+    owed: Option<Instant>,
     completed: Option<Vec<u8>>,
+    unshown: bool,
+    came: Option<Instant>,
     frame: Option<(u32, u32, u32)>,
     hidden: Option<Instant>,
+    rested: bool,
     show: bool,
 }
 
 impl DlssRender {
-    pub fn new(shared: Arc<Mutex<DlssShared>>, wake: mpsc::Sender<Msg>) -> Self {
+    pub fn new(shared: Arc<Mutex<DlssShared>>, wake: mpsc::Sender<Msg>, picture_lag: Arc<AtomicU64>, jump: Arc<Mutex<Jump>>) -> Self {
         Self {
             shared, wake, host: dlss5::available(), request: DlssRequest::default(),
             changed_at: Instant::now(), surfaces: Surfaces::new(), worker: None,
-            failure: None, pixels: PixelBuffer::default(), capture: None, flight: Flight::default(), behind_since: None,
-            completed: None, frame: None, hidden: None, show: false,
+            failure: None, pixels: PixelBuffer::default(), capture: None, flight: Flight::default(), pace: Pace::default(),
+            picture_lag, lag: 0.0, jump, jumped: None, sought: None, rushed: false, last: None, owed: None, completed: None, unshown: false, came: None, frame: None, hidden: None, rested: false, show: false,
         }
     }
 
@@ -324,11 +408,45 @@ impl DlssRender {
 
     fn cancel(&mut self) {
         if let Some(worker) = &mut self.worker { worker.cancel(); }
-        self.capture = None;
-        self.flight.pending = None;
-        self.flight.completed = None;
-        self.behind_since = None;
+        self.give_up();
+        (self.sought, self.rested, self.owed) = (None, false, None);
+        self.set_lag(0.0);
+    }
+
+    fn give_up(&mut self) {
+        self.clear();
+        self.flight.clear();
         self.completed = None;
+    }
+
+    fn follow_jump(&mut self, came: Option<Instant>) {
+        let jump = *self.jump.lock().unwrap();
+        if jump.at != self.jumped {
+            (self.jumped, self.sought) = (jump.at, Some(Instant::now()));
+            self.rushed = self.completed.is_none() && !self.flight.out.is_empty();
+            self.give_up();
+        }
+        if self.sought.is_none() { return; }
+        self.sought = Some(Instant::now());
+        if jump.over || came.is_some() && came > jump.at {
+            self.sought = None;
+            self.flight.clear();
+            self.show |= self.rushed;
+        }
+    }
+
+    fn clear(&mut self) {
+        self.capture = None;
+        self.unshown = false;
+        self.pace = Pace::default();
+        if !self.flight.settled() { self.flight.clear(); }
+    }
+
+    fn set_lag(&mut self, lag: f64) {
+        if self.lag != lag {
+            self.lag = lag;
+            self.picture_lag.store(lag.to_bits(), Ordering::Relaxed);
+        }
     }
 
     fn fail(&mut self, reason: String) {
@@ -337,21 +455,24 @@ impl DlssRender {
         self.report(0.0, Some(reason));
     }
 
-    pub fn new_frame(&mut self) {
-        if self.flight.advance() {
-            self.capture = None;
-            let since = *self.behind_since.get_or_insert_with(Instant::now);
-            if since.elapsed() >= BEHIND_LIMIT {
-                self.fail("DLSS cannot keep up with this video's frame rate; using Sharp. Turn DLSS off and on to retry".into());
-            }
+    pub fn new_frame(&mut self, at: Instant) {
+        self.follow_jump(Some(at));
+        if self.hidden.is_some() { self.give_up(); }
+        if self.last.replace(at).is_some_and(|last| at.saturating_duration_since(last) > PAUSE) {
+            self.pace = Pace::default();
         }
-        self.completed = None;
+        self.flight.due(Some(at));
+        if self.pace.judged().is_some_and(|share| share < KEEPS_UP) {
+            self.fail("DLSS cannot keep up with this video's frame rate; using Sharp. Turn DLSS off and on to retry".into());
+        }
     }
 
     pub fn redrawn(&mut self) {
-        self.flight.advance();
-        self.capture = None;
-        self.completed = None;
+        self.flight.due(None);
+    }
+
+    pub fn resized(&mut self) {
+        self.show = true;
     }
 
     pub fn suspend(&mut self) {
@@ -361,14 +482,13 @@ impl DlssRender {
 
     pub fn hide(&mut self) {
         self.hidden.get_or_insert_with(Instant::now);
-        self.capture = None;
-        self.flight.pending = None;
-        self.behind_since = None;
+        self.clear();
+        (self.rested, self.owed) = (self.worker.is_some(), None);
         self.show = true;
     }
 
     pub fn poll(&mut self) {
-        if self.hidden.is_some_and(|at| at.elapsed() >= HIDDEN_LIMIT) {
+        if self.hidden.is_some_and(|at| at.elapsed() >= HIDDEN_LIMIT || !self.shared.lock().unwrap().request.enabled) {
             self.cancel();
             self.report(0.0, None);
         }
@@ -385,6 +505,10 @@ impl DlssRender {
         if self.capture.is_some() {
             return Some(Duration::from_millis(2));
         }
+        if let Some(looked) = self.sought.filter(|_| self.worker.as_ref().is_some_and(|w| w.ready && !w.stopping)) {
+            return Some(SEEK_POLL.saturating_sub(looked.elapsed()));
+        }
+        if let Some(owed) = self.owed { return Some(STUCK.saturating_sub(owed.elapsed())); }
         if self.request.enabled && self.failure.is_none() && self.worker.is_none() {
             return Some(DEBOUNCE.saturating_sub(self.changed_at.elapsed()));
         }
@@ -414,21 +538,29 @@ impl DlssRender {
                 Ok(_) if worker.stopping => {},
                 Ok(WorkerEvent::Ready) => worker.ready = true,
                 Ok(WorkerEvent::Frame { serial, pixels }) => {
-                    if self.flight.complete(serial) {
-                        self.completed = Some(pixels);
-                        self.behind_since = None;
+                    if let Some(picture) = self.flight.complete(serial) {
+                        (self.completed, self.unshown, self.came) = (Some(pixels), true, picture.came);
+                        self.rested = false;
                     }
+                    let more = self.flight.out.len() > self.capture.is_some() as usize;
+                    self.owed = more.then(Instant::now);
                 }
-                Ok(WorkerEvent::Failed(error)) => { self.fail(error); }
+                Ok(WorkerEvent::Failed(error)) => { self.worker_failed(error); }
                 Err(mpsc::TryRecvError::Empty) => break,
                 Err(mpsc::TryRecvError::Disconnected) => {
                     let unexpected = !worker.stopping;
                     self.worker = None;
-                    if unexpected { self.fail("DLSS worker stopped; using Sharp".into()); }
+                    if unexpected { self.worker_failed("DLSS worker stopped; using Sharp".into()); }
                     break;
                 }
             }
         }
+    }
+
+    fn worker_failed(&mut self, error: String) {
+        if !self.rested { return self.fail(error); }
+        self.cancel();
+        self.changed_at = Instant::now();
     }
 
     pub fn prepare(&mut self, target_w: u32, target_h: u32) -> Draw {
@@ -471,46 +603,63 @@ impl DlssRender {
             self.report(0.0, Some("starting DLSS; using Sharp".into()));
             return Draw::Target;
         }
-        if let Err(error) = self.send_captured() { self.fail(error); return Draw::Target; }
-        if self.completed.is_some() { return Draw::Ready; }
-        if show {
-            self.redrawn();
+        self.follow_jump(None);
+        if let Err(error) = self.advance() { self.fail(error); return Draw::Target; }
+        if show && !self.flight.settled() {
+            self.clear();
             let _ = self.wake.send(Msg::Redraw);
-            return Draw::Target;
+            self.unshown = self.completed.is_some();
+            return if self.unshown { Draw::Ready } else { Draw::Target };
         }
-        if self.flight.pending.is_some() { return Draw::Wait; }
-        let fbo = self.surfaces.input((w, h));
-        self.frame = Some((fbo, w, h));
-        Draw::Input(fbo, w, h)
+        if !self.flight.drawn {
+            let fbo = self.surfaces.input((w, h));
+            self.frame = Some((fbo, w, h));
+            return Draw::Input(fbo, w, h);
+        }
+        self.unshown |= self.flight.settled();
+        if self.unshown { Draw::Ready } else { Draw::Wait }
     }
 
-    fn send_captured(&mut self) -> Result<(), String> {
-        let Some(capture) = &self.capture else { return Ok(()) };
-        if !capture.poll()? { return Ok(()); }
-        let input = self.worker.as_ref().and_then(|w| w.input.as_ref()).ok_or("DLSS worker queue unavailable; using Sharp")?;
-        let mut pixels = input.spare();
-        self.pixels.read(&mut pixels)?;
-        input.send(InputFrame { serial: capture.serial, pixels });
-        self.capture = None;
+    fn advance(&mut self) -> Result<(), String> {
+        if self.owed.is_some_and(|since| since.elapsed() >= STUCK) { return Err("DLSS stopped answering; using Sharp".into()); }
+        if let Some(capture) = &self.capture {
+            if !capture.poll()? { return Ok(()); }
+            let input = self.worker.as_ref().and_then(|w| w.input.as_ref()).ok_or("DLSS worker queue unavailable; using Sharp")?;
+            let mut pixels = input.spare();
+            self.pixels.read(&mut pixels)?;
+            input.send(InputFrame { serial: capture.serial, pixels });
+            self.owed.get_or_insert_with(Instant::now);
+            self.capture = None;
+        }
+        if self.sought.is_some() { return Ok(()); }
+        if let Some(picture) = self.flight.next() {
+            self.capture = Some(Capture::start(&mut self.pixels, self.surfaces.in_fbo, self.surfaces.in_size, picture.serial)?);
+        }
         Ok(())
     }
 
+    fn drew(&mut self) {
+        self.flight.came = self.flight.came.filter(|_| self.pace.counts());
+        self.flight.drew();
+    }
+
+    fn showed(&mut self) {
+        self.unshown = false;
+        let delay = self.came.take().map(|came| came.elapsed().as_secs_f64());
+        if let Some(lag) = delay.and_then(|delay| self.pace.showed(delay, self.lag)) { self.set_lag(lag); }
+    }
+
     pub fn process(&mut self, target: u32, target_w: u32, target_h: u32) -> bool {
-        if let Some((fbo, w, h)) = self.frame.take() {
-            match Capture::start(&mut self.pixels, fbo, (w, h), self.flight.serial) {
-                Ok(capture) => {
-                    self.capture = Some(capture);
-                    self.flight.pending = Some(self.flight.serial);
-                    return false;
-                }
-                Err(error) => {
-                    self.fail(error);
-                    let _ = self.wake.send(Msg::Redraw);
-                    return false;
-                }
+        if self.frame.take().is_some() {
+            self.drew();
+            if let Err(error) = self.advance() {
+                self.fail(error);
+                let _ = self.wake.send(Msg::Redraw);
+                return false;
             }
+            if !self.unshown { return false; }
         }
-        if let Some(pixels) = &self.completed {
+        if let Some(pixels) = self.completed.as_ref().filter(|_| self.unshown) {
             let Some(worker) = &self.worker else { return true };
             let (w, h) = worker.header.output;
             let fbo = self.surfaces.output((w, h));
@@ -525,6 +674,7 @@ impl DlssRender {
                 gl::BlitFramebuffer(0, 0, w as i32, h as i32, 0, 0, target_w as i32, target_h as i32, gl::COLOR_BUFFER_BIT, gl::LINEAR);
                 gl::BindFramebuffer(gl::FRAMEBUFFER, 0);
             }
+            self.showed();
             self.report(self.request.options.factor, None);
         }
         true
@@ -587,41 +737,315 @@ mod tests {
         assert!(output.0 <= 1000 && output.1 < 600);
     }
 
-    #[test]
-    fn newer_frames_reject_pending_and_completed_reconstructions() {
-        let mut flight = Flight::default();
-        flight.pending = Some(0);
-        assert!(flight.advance(), "an over-budget frame requires fallback");
-        assert!(!flight.complete(0), "late output must never be displayed");
-        flight.pending = Some(1);
-        assert!(flight.complete(1));
-        assert_eq!(flight.completed, Some(1));
-        assert!(!flight.advance(), "finished work does not stall the next frame");
-        assert_eq!(flight.completed, None);
+    fn playing() -> (std::mem::ManuallyDrop<DlssRender>, mpsc::Sender<WorkerEvent>, mpsc::Receiver<Msg>) {
+        let wanted = request((1280, 720), (2560, 1440));
+        let (wake, wakes) = mpsc::channel();
+        let mut render = DlssRender::new(Arc::new(Mutex::new(DlssShared { request: wanted, ..Default::default() })), wake, Arc::default(), Arc::default());
+        render.host = Ok(std::path::PathBuf::from("unused-test-host"));
+        render.request = wanted;
+        (render.surfaces.in_fbo, render.surfaces.in_size) = (1, (1280, 720));
+        let events = running(&mut render, header((1280, 720)));
+        (std::mem::ManuallyDrop::new(render), events, wakes)
+    }
+
+    fn came(render: &mut DlssRender, ago: Duration) -> u64 {
+        render.new_frame(Instant::now() - ago);
+        render.drew();
+        render.flight.next();
+        render.flight.serial
+    }
+
+    fn finish(events: &mpsc::Sender<WorkerEvent>, serial: u64) {
+        events.send(WorkerEvent::Frame { serial, pixels: vec![serial as u8] }).unwrap();
+    }
+
+    fn shown(render: &mut DlssRender) -> Option<u8> {
+        (render.prepare(2560, 1440) == Draw::Ready).then(|| {
+            render.showed();
+            render.completed.as_ref().unwrap()[0]
+        })
     }
 
     #[test]
-    fn late_frames_fall_back_only_after_the_behind_limit() {
-        let (wake, _) = mpsc::channel();
-        let mut render = DlssRender::new(Arc::new(Mutex::new(DlssShared::default())), wake);
-        let (events, rx) = mpsc::channel();
-        render.worker = Some(Worker {
-            header: header((1280, 720)),
-            input: Some(Mailbox::default()), events: rx, control: SessionControl::new(), ready: true, stopping: false,
-        });
-        render.flight.pending = Some(render.flight.serial);
-        render.new_frame();
-        assert!(render.failure.is_none(), "a GPU clocking up after a pause misses a few frames");
-        render.flight.pending = Some(render.flight.serial);
-        events.send(WorkerEvent::Frame { serial: render.flight.serial, pixels: vec![] }).unwrap();
+    fn a_late_picture_is_shown_and_none_out_of_order() {
+        let (mut render, events, _wakes) = playing();
+        let first = came(&mut render, Duration::ZERO);
+        let second = came(&mut render, Duration::ZERO);
+        assert_eq!(shown(&mut render), None, "the one before stays, not a plain picture");
+        assert_eq!(render.prepare(2560, 1440), Draw::Wait);
+        finish(&events, first);
+        assert_eq!(shown(&mut render), Some(first as u8), "one newer was drawn since");
+        assert_eq!(render.prepare(2560, 1440), Draw::Wait, "once, while the next is under way");
+        finish(&events, second);
+        finish(&events, first);
+        assert_eq!(shown(&mut render), Some(second as u8));
+        assert_eq!(render.completed, Some(vec![second as u8]), "one from before a shown one is dropped");
+    }
+
+    #[test]
+    fn two_pictures_are_under_way_and_the_newest_waits() {
+        let mut flight = Flight::default();
+        for _ in 0..2 { flight.drew(); assert!(flight.next().is_some()); }
+        for _ in 0..2 { flight.drew(); assert!(flight.next().is_none()); }
+        assert_eq!(flight.complete(1).map(|p| p.serial), Some(1));
+        assert_eq!(flight.next().map(|p| p.serial), Some(4), "the third was replaced by a newer one");
+        assert_eq!(flight.complete(4).map(|p| p.serial), Some(4), "the second never came");
+        assert!(flight.settled() && flight.complete(2).is_none());
+    }
+
+    #[test]
+    fn sharp_takes_over_by_the_share_of_pictures_shown() {
+        for (every, keeps) in [(1, true), (3, false)] {
+            let (mut render, events, _wakes) = playing();
+            for n in 1..=UNCOUNTED + 2 * WINDOW {
+                let serial = came(&mut render, Duration::from_millis(50));
+                if every == 1 || n % every != 0 {
+                    finish(&events, serial);
+                    shown(&mut render);
+                }
+            }
+            assert_eq!(render.failure.is_none(), keeps, "{:?}", render.failure);
+            assert!(keeps || render.failure.as_deref().is_some_and(|f| f.contains("cannot keep up")));
+        }
+    }
+
+    #[test]
+    fn the_delay_is_told_once_steady_and_taken_back() {
+        let (mut render, events, _wakes) = playing();
+        let mut told = Vec::new();
+        for n in 0..4 * MEASURED {
+            let serial = came(&mut render, Duration::from_millis(40 + (n % 3) as u64));
+            finish(&events, serial);
+            shown(&mut render);
+            let lag = f64::from_bits(render.picture_lag.load(Ordering::Relaxed));
+            if told.last() != Some(&lag) { told.push(lag); }
+        }
+        assert_eq!(told.len(), 2, "from none to one delay: {told:?}");
+        assert!((0.040..0.046).contains(&told[1]), "{told:?}");
+        render.request.enabled = false;
+        render.shared.lock().unwrap().request.enabled = false;
+        assert_eq!(render.prepare(2560, 1440), Draw::Target);
+        assert_eq!(render.picture_lag.load(Ordering::Relaxed), 0);
+        render.picture_lag.store(1, Ordering::Relaxed);
+        render.prepare(2560, 1440);
+        assert_eq!(render.picture_lag.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn the_delay_follows_a_lasting_change_only() {
+        let told = |series: &[(usize, f64)]| {
+            let (mut pace, mut lag, mut changes) = (Pace::default(), 0.0, 0);
+            for (medians, ms) in series {
+                for _ in 0..medians * MEASURED {
+                    if let Some(new) = pace.showed(ms / 1000.0, lag) { (lag, changes) = (new, changes + 1); }
+                }
+            }
+            (changes, (lag * 1000.0).round())
+        };
+        assert_eq!(told(&[(2, 41.5), (4, 29.7), (3, 43.1), (2, 31.6), (1, 42.4), (2, 32.2), (1, 40.3), (1, 32.3), (5, 48.1), (2, 38.7), (5, 31.8), (2, 39.7), (2, 31.2), (1, 42.7), (6, 28.8), (1, 22.4)]).0, 1);
+        assert_eq!(told(&[(1, 45.3), (1, 36.0), (5, 27.6), (1, 44.4), (5, 28.0), (1, 36.0), (2, 49.2), (1, 41.1), (2, 25.9), (3, 36.2), (7, 43.0), (3, 29.4), (3, 23.1), (6, 29.6)]).0, 2);
+        assert_eq!(told(&[(1, 58.3), (1, 43.8), (1, 86.0), (1, 76.9), (1, 138.1), (2, 49.5), (4, 112.4), (1, 144.7)]).0, 1);
+        assert_eq!(told(&[(1, 33.4), (1, 39.6), (13, 31.0)]).0, 1);
+        assert_eq!(told(&[(1, 40.0), (11, 70.0), (1, 40.0), (11, 70.0)]), (1, 40.0), "it came back each time");
+        assert_eq!(told(&[(1, 40.0), (30, 70.0)]), (2, 70.0));
+        assert_eq!(told(&[(1, 8.0), (30, 8.0)]), (1, 8.0), "a short one is told too");
+    }
+
+    #[test]
+    fn the_first_pictures_after_a_start_a_seek_or_a_pause_do_not_count() {
+        for after in ["start", "seek", "pause"] {
+            let (mut render, events, _wakes) = playing();
+            if after != "start" {
+                for _ in 0..UNCOUNTED + WINDOW / 2 {
+                    let serial = came(&mut render, Duration::ZERO);
+                    finish(&events, serial);
+                    shown(&mut render);
+                }
+                assert_eq!(render.pace.came, WINDOW / 2);
+            }
+            if after == "seek" { seek(&render, Instant::now()); }
+            if after == "pause" { render.last = Instant::now().checked_sub(2 * PAUSE); }
+            for _ in 0..UNCOUNTED { came(&mut render, Duration::ZERO); }
+            render.flight.clear();
+            for _ in 0..=WINDOW {
+                let serial = came(&mut render, Duration::ZERO);
+                finish(&events, serial);
+                shown(&mut render);
+            }
+            assert!(render.failure.is_none(), "{after}: {:?}", render.failure);
+            assert_eq!(render.pace.came, 1, "{after}: a window was judged");
+        }
+    }
+
+    #[test]
+    fn a_finished_copy_is_good_however_late_it_is_looked_at() {
+        assert_eq!(Capture::finished(gl::ALREADY_SIGNALED, 2 * STUCK), Ok(true));
+        assert_eq!(Capture::finished(gl::CONDITION_SATISFIED, STUCK), Ok(true));
+        assert_eq!(Capture::finished(gl::TIMEOUT_EXPIRED, STUCK / 2), Ok(false));
+        assert!(Capture::finished(gl::TIMEOUT_EXPIRED, STUCK).is_err());
+        assert!(Capture::finished(gl::WAIT_FAILED, Duration::ZERO).is_err());
+    }
+
+    #[test]
+    fn a_stuck_worker_gives_way_to_sharp_within_a_second() {
+        let (mut render, _events, _wakes) = playing();
+        came(&mut render, Duration::ZERO);
+        render.owed = Some(Instant::now());
+        assert_eq!(render.prepare(2560, 1440), Draw::Wait);
+        assert!(render.next_wake(true).is_some_and(|d| d <= Duration::from_secs(1)), "paused, nothing else wakes the loop");
+        render.owed = Instant::now().checked_sub(STUCK);
+        assert_eq!(render.prepare(2560, 1440), Draw::Target);
+        assert!(render.failure.as_deref().is_some_and(|f| f.contains("stopped answering")));
+        assert!(render.worker.as_ref().is_some_and(|w| w.stopping));
+    }
+
+    #[test]
+    fn a_picture_back_starts_the_wait_for_the_next() {
+        let (mut render, events, _wakes) = playing();
+        let first = came(&mut render, Duration::ZERO);
+        let second = came(&mut render, Duration::ZERO);
+        render.owed = Instant::now().checked_sub(STUCK);
+        finish(&events, first);
+        assert_eq!(shown(&mut render), Some(first as u8), "slow is for the share to judge");
+        assert!(render.owed.is_some_and(|since| since.elapsed() < STUCK));
+        finish(&events, second);
         render.poll();
-        assert!(render.behind_since.is_none(), "an on-time frame ends the run");
-        render.flight.pending = Some(render.flight.serial);
-        render.new_frame();
-        render.behind_since = Some(Instant::now() - BEHIND_LIMIT);
-        render.flight.pending = Some(render.flight.serial);
-        render.new_frame();
-        assert!(render.failure.as_deref().is_some_and(|f| f.contains("cannot keep up")));
+        assert!(render.owed.is_none(), "an idle worker owes nothing");
+    }
+
+    fn seek(render: &DlssRender, at: Instant) {
+        *render.jump.lock().unwrap() = Jump { at: Some(at), over: false };
+    }
+
+    #[test]
+    fn after_a_seek_nothing_from_before_it_is_shown() {
+        let (mut render, events, _wakes) = playing();
+        let old = came(&mut render, Duration::ZERO);
+        finish(&events, old);
+        assert_eq!(shown(&mut render), Some(old as u8));
+        for _ in 0..3 {
+            let done = came(&mut render, Duration::ZERO);
+            let under_way = came(&mut render, Duration::ZERO);
+            finish(&events, done);
+            render.poll();
+            seek(&render, Instant::now());
+            finish(&events, under_way);
+            assert_eq!(shown(&mut render), None);
+            render.drew();
+            assert!(render.advance().is_ok() && render.capture.is_none());
+            assert_eq!(render.prepare(2560, 1440), Draw::Wait);
+            assert!(render.completed.is_none());
+        }
+        let before = render.jumped.unwrap() - Duration::from_millis(1);
+        render.new_frame(before);
+        assert!(render.sought.is_some());
+        let after = came(&mut render, Duration::ZERO);
+        assert!(render.sought.is_none());
+        finish(&events, after);
+        assert_eq!(shown(&mut render), Some(after as u8));
+    }
+
+    #[test]
+    fn scrubbing_faster_than_dlss_shows_plain_pictures() {
+        let (mut render, events, _wakes) = playing();
+        let old = came(&mut render, Duration::ZERO);
+        finish(&events, old);
+        shown(&mut render);
+        for n in 0..4 {
+            seek(&render, Instant::now());
+            assert_ne!(render.prepare(2560, 1440), Draw::Target, "never the picture before the seek");
+            render.new_frame(Instant::now());
+            let plain = render.prepare(2560, 1440) == Draw::Target;
+            assert_eq!(plain, n > 0, "seek {n}");
+            render.drew();
+            render.flight.next();
+        }
+        let last = render.flight.serial;
+        finish(&events, last);
+        assert_eq!(shown(&mut render), Some(last as u8));
+    }
+
+    #[test]
+    fn paused_a_seek_heard_of_after_its_picture_still_ends_on_it() {
+        let (mut render, events, _wakes) = playing();
+        let old = came(&mut render, Duration::ZERO);
+        finish(&events, old);
+        shown(&mut render);
+        came(&mut render, Duration::from_millis(5));
+        seek(&render, Instant::now());
+        assert_eq!(shown(&mut render), None);
+        render.drew();
+        assert_eq!(render.prepare(2560, 1440), Draw::Wait, "it may be from before the seek");
+        render.sought = Instant::now().checked_sub(SEEK_POLL);
+        assert_eq!(render.next_wake(true), Some(Duration::ZERO));
+        assert_eq!(render.prepare(2560, 1440), Draw::Wait);
+        assert!(render.next_wake(true).is_some_and(|d| !d.is_zero() && d <= SEEK_POLL), "looked at again later");
+        render.jump.lock().unwrap().over = true;
+        assert!(matches!(render.prepare(2560, 1440), Draw::Input(..)), "the current picture is drawn again");
+        render.drew();
+        render.flight.next();
+        let current = render.flight.serial;
+        finish(&events, current);
+        assert_eq!(shown(&mut render), Some(current as u8));
+    }
+
+    #[test]
+    fn new_slots_get_the_last_reconstruction_and_what_is_under_way_is_given_up() {
+        let (mut render, events, wakes) = playing();
+        let first = came(&mut render, Duration::ZERO);
+        finish(&events, first);
+        assert_eq!(shown(&mut render), Some(first as u8));
+        let second = came(&mut render, Duration::ZERO);
+        render.resized();
+        assert_eq!(shown(&mut render), Some(first as u8), "no plain picture in between");
+        assert!(matches!(wakes.try_recv(), Ok(Msg::Redraw)), "the current picture is captured next");
+        assert!(!render.flight.drawn);
+        finish(&events, second);
+        render.poll();
+        assert_eq!(render.completed, Some(vec![first as u8]));
+    }
+
+    #[test]
+    fn paused_it_ends_on_the_current_picture() {
+        let (mut render, events, _wakes) = playing();
+        let [first, second, third] = [(); 3].map(|_| came(&mut render, Duration::ZERO));
+        finish(&events, first);
+        render.poll();
+        assert_eq!(render.flight.next().map(|p| p.serial), Some(third));
+        assert_eq!(shown(&mut render), Some(first as u8));
+        finish(&events, second);
+        assert_eq!(shown(&mut render), Some(second as u8));
+        finish(&events, third);
+        assert_eq!(shown(&mut render), Some(third as u8));
+        assert_eq!(shown(&mut render), Some(third as u8), "a redraw for the frame tap gets it again");
+    }
+
+    #[test]
+    fn a_worker_that_died_behind_a_hidden_window_is_replaced_once() {
+        let (mut render, events, _wakes) = playing();
+        render.hide();
+        assert_eq!(render.prepare(2560, 1440), Draw::Target);
+        came(&mut render, Duration::ZERO);
+        events.send(WorkerEvent::Failed("the pipe has been ended".into())).unwrap();
+        drop(events);
+        assert_eq!(render.prepare(2560, 1440), Draw::Target);
+        assert!(render.failure.is_none() && render.worker.is_none());
+        assert!(render.next_wake(true).is_some(), "another is started");
+        let events = running(&mut render, header((1280, 720)));
+        events.send(WorkerEvent::Failed("the pipe has been ended".into())).unwrap();
+        render.poll();
+        assert!(render.failure.is_some());
+    }
+
+    #[test]
+    fn turned_off_behind_a_hidden_window_the_worker_goes_at_once() {
+        let (mut render, _events, _wakes) = playing();
+        render.hide();
+        render.poll();
+        assert!(render.worker.as_ref().is_some_and(|w| !w.stopping));
+        render.shared.lock().unwrap().request.enabled = false;
+        render.poll();
+        assert!(render.worker.as_ref().is_some_and(|w| w.stopping));
     }
 
     #[test]
@@ -641,7 +1065,7 @@ mod tests {
     fn paused_debounce_has_a_deadline_and_failure_does_not_retry() {
         let (tx, _) = mpsc::channel();
         let shared = Arc::new(Mutex::new(DlssShared::default()));
-        let mut render = DlssRender::new(shared, tx);
+        let mut render = DlssRender::new(shared, tx, Arc::default(), Arc::default());
         render.request = request((1920, 1080), (1280, 720));
         assert!(render.next_wake(true).is_some_and(|d| d <= DEBOUNCE));
         render.changed_at = Instant::now() - DEBOUNCE;
@@ -658,7 +1082,7 @@ mod tests {
         let wanted = request((1920, 1080), (1280, 720));
         let shared = Arc::new(Mutex::new(DlssShared { request: wanted, ..Default::default() }));
         let (wake, _) = mpsc::channel();
-        let mut render = DlssRender::new(shared.clone(), wake);
+        let mut render = DlssRender::new(shared.clone(), wake, Arc::default(), Arc::default());
         render.host = Ok(std::path::PathBuf::from("unused-test-host"));
         render.request = wanted;
         render.changed_at = Instant::now() - DEBOUNCE;
@@ -686,14 +1110,13 @@ mod tests {
         let wanted = request((1280, 720), (2560, 1440));
         let shared = Arc::new(Mutex::new(DlssShared { request: wanted, ..Default::default() }));
         let (wake, _wakes) = mpsc::channel();
-        let mut render = DlssRender::new(shared.clone(), wake);
+        let mut render = DlssRender::new(shared.clone(), wake, Arc::default(), Arc::default());
         render.host = Ok(std::path::PathBuf::from("unused-test-host"));
         let events = running(&mut render, header((1280, 720)));
         assert_eq!(render.prepare(2560, 1440), Draw::Target, "a changed request shows the plain picture meanwhile");
-        let serial = render.flight.serial;
-        render.flight.pending = Some(serial);
+        let serial = came(&mut render, Duration::ZERO);
         assert_eq!(render.prepare(2560, 1440), Draw::Wait);
-        events.send(WorkerEvent::Frame { serial, pixels: vec![] }).unwrap();
+        finish(&events, serial);
         assert_eq!(render.prepare(2560, 1440), Draw::Ready);
         assert_eq!(render.prepare(1920, 1080), Draw::Ready, "a resize fits the same result again");
         {
@@ -714,7 +1137,7 @@ mod tests {
         let wanted = request((1280, 720), (2560, 1440));
         let shared = Arc::new(Mutex::new(DlssShared { request: wanted, ..Default::default() }));
         let (wake, _wakes) = mpsc::channel();
-        let mut render = DlssRender::new(shared, wake);
+        let mut render = DlssRender::new(shared, wake, Arc::default(), Arc::default());
         render.host = Ok(std::path::PathBuf::from("unused-test-host"));
         let _events = running(&mut render, header((1280, 720)));
         assert_eq!(render.next_wake(false), None, "between files nothing is hidden");
@@ -733,7 +1156,7 @@ mod tests {
         let wanted = request((1280, 720), (2560, 1440));
         let shared = Arc::new(Mutex::new(DlssShared { request: wanted, ..Default::default() }));
         let (wake, _wakes) = mpsc::channel();
-        let mut render = DlssRender::new(shared.clone(), wake);
+        let mut render = DlssRender::new(shared.clone(), wake, Arc::default(), Arc::default());
         render.host = Ok(std::path::PathBuf::from("unused-test-host"));
         render.request = wanted;
         render.fail("DLSS cannot keep up".into());
@@ -753,31 +1176,33 @@ mod tests {
         for hidden in [false, true] {
             let wanted = request((1280, 720), (2560, 1440));
             let (wake, wakes) = mpsc::channel();
-            let mut render = DlssRender::new(Arc::new(Mutex::new(DlssShared { request: wanted, ..Default::default() })), wake);
+            let mut render = DlssRender::new(Arc::new(Mutex::new(DlssShared { request: wanted, ..Default::default() })), wake, Arc::default(), Arc::default());
             render.host = Ok(std::path::PathBuf::from("unused-test-host"));
             render.request = wanted;
             let events = running(&mut render, header((1280, 720)));
-            let old = render.flight.serial;
-            render.flight.pending = Some(old);
+            let old = came(&mut render, Duration::ZERO);
             let size = if hidden { render.hide(); (2560, 1440) } else { (1920, 1080) };
             assert_eq!(render.prepare(size.0, size.1), Draw::Target);
             assert!(matches!(wakes.try_recv(), Ok(Msg::Redraw)), "the picture is captured next");
-            render.flight.pending = Some(render.flight.serial);
-            events.send(WorkerEvent::Frame { serial: old, pixels: vec![] }).unwrap();
+            render.drew();
+            render.flight.next();
+            finish(&events, old);
             assert_eq!(render.prepare(size.0, size.1), Draw::Wait, "hidden: {hidden}");
         }
     }
 
     #[test]
     fn a_picture_mpv_redraws_is_reconstructed_again() {
-        let (wake, _) = mpsc::channel();
-        let mut render = DlssRender::new(Arc::default(), wake);
-        render.flight.pending = Some(0);
-        assert!(render.flight.complete(0));
-        render.completed = Some(vec![]);
+        let (mut render, events, _wakes) = playing();
+        let first = came(&mut render, Duration::ZERO);
+        finish(&events, first);
+        assert_eq!(shown(&mut render), Some(first as u8));
+        let counted = render.pace.came;
         render.redrawn();
-        assert!(render.completed.is_none() && render.flight.pending.is_none());
-        assert!(render.behind_since.is_none(), "only a new picture can be late");
+        assert!(!render.flight.drawn);
+        render.drew();
+        assert_eq!(render.pace.came, counted, "only a new picture can be late");
+        assert!(render.flight.next().is_some() && !render.flight.settled());
     }
 
     #[test]
@@ -785,7 +1210,7 @@ mod tests {
         let wanted = request((1920, 1080), (1280, 720));
         let shared = Arc::new(Mutex::new(DlssShared { request: wanted, ..Default::default() }));
         let (wake, _) = mpsc::channel();
-        let mut render = DlssRender::new(shared, wake);
+        let mut render = DlssRender::new(shared, wake, Arc::default(), Arc::default());
         render.host = Ok(std::path::PathBuf::from("unused-test-host"));
         let (events, rx) = mpsc::channel();
         render.worker = Some(Worker {

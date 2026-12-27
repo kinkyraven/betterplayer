@@ -1,6 +1,8 @@
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::ptr;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Instant;
 
 #[repr(C)]
 pub struct mpv_handle {
@@ -156,7 +158,15 @@ pub struct Mpv {
     pub observed_time: AtomicU64,
     pub picture_ready: AtomicBool,
     pub observed_size: AtomicU64,
-    pub picture_lag: AtomicU64,
+    pub picture_lag: Arc<AtomicU64>,
+    pub jump: Arc<Mutex<Jump>>,
+}
+
+#[derive(Clone, Copy, Default)]
+#[cfg_attr(not(windows), allow(dead_code))]
+pub struct Jump {
+    pub at: Option<Instant>,
+    pub over: bool,
 }
 unsafe impl Send for Mpv {}
 unsafe impl Sync for Mpv {}
@@ -186,7 +196,7 @@ impl Mpv {
         if handle.is_null() {
             return Err("mpv_create failed (check LC_NUMERIC)".into());
         }
-        Ok(Mpv { handle, observed_time: AtomicU64::new(0.0f64.to_bits()), picture_ready: AtomicBool::new(false), observed_size: AtomicU64::new(0), picture_lag: AtomicU64::new(0) })
+        Ok(Mpv { handle, observed_time: AtomicU64::new(0.0f64.to_bits()), picture_ready: AtomicBool::new(false), observed_size: AtomicU64::new(0), picture_lag: Arc::default(), jump: Arc::default() })
     }
 
     pub fn set_option(&self, name: &str, value: &str) -> Result<(), String> {

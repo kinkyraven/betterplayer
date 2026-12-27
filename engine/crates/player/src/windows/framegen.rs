@@ -298,6 +298,12 @@ impl FrameGen {
         self.stop(None);
     }
 
+    pub fn settle(&mut self) {
+        if self.session.is_some() && self.shared.lock().unwrap().target_fps <= 0.0 {
+            self.suspend();
+        }
+    }
+
     fn stop(&mut self, reason: Option<String>) {
         (self.session, self.request, self.job, self.ready) = (None, None, None, None);
         self.timeline.pace.forget();
