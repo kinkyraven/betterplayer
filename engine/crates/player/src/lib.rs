@@ -1091,19 +1091,49 @@ mod tests {
     }
 
     #[test]
-    fn sound_without_a_video_is_not_delayed() {
-        let (tx, positions) = std::sync::mpsc::channel();
-        let options = PlayerOptions { mpv_options: vec![("ao".into(), "null".into())], ..PlayerOptions::default() };
+    fn sound_is_delayed_for_a_late_picture_only_with_a_video() {
+        let (dir, [video, sound, _]) = media("sound");
+        for (file, delay) in [(video, 0.5), (sound, 0.0)] {
+            let (tx, positions) = std::sync::mpsc::channel();
+            let options = PlayerOptions { hwdec: Some("no".into()), mpv_options: vec![("ao".into(), "null".into())], ..PlayerOptions::default() };
+            let player = Player::new(2, 2, options, Some(Arc::new(move |e| {
+                if let PlayerEvent::TimePos(t) = e { let _ = tx.send(t); }
+            }))).unwrap();
+            player.load(&file, None).unwrap();
+            player.mpv.picture_lag.store(0.5f64.to_bits(), Ordering::Relaxed);
+            player.play().unwrap();
+            while positions.recv_timeout(Duration::from_secs(10)).expect("it plays") < 0.2 {}
+            assert_eq!(player.mpv.get_double("audio-delay"), Some(delay), "{file}");
+            assert_ne!(player.mpv.picture_lag.load(Ordering::Relaxed), 0);
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_seek_is_noticed_and_so_is_playing_on_after_it() {
+        let (tx, noticed) = std::sync::mpsc::channel();
+        let jump = Arc::new(std::sync::OnceLock::<Arc<Mutex<mpv::Jump>>>::new());
+        let read = jump.clone();
+        let options = PlayerOptions { hwdec: Some("no".into()), mpv_options: vec![("ao".into(), "null".into())], ..PlayerOptions::default() };
         let player = Player::new(2, 2, options, Some(Arc::new(move |e| {
-            if let PlayerEvent::TimePos(t) = e { let _ = tx.send(t); }
+            if let (PlayerEvent::FileLoaded | PlayerEvent::Seek, Some(jump)) = (e, read.get()) { let _ = tx.send(*jump.lock().unwrap()); }
         }))).unwrap();
-        let (dir, [_, sound, _]) = media("sound");
-        player.load(&sound, None).unwrap();
-        player.mpv.picture_lag.store(0.5f64.to_bits(), Ordering::Relaxed);
-        player.play().unwrap();
-        while positions.recv_timeout(Duration::from_secs(10)).expect("it plays") < 0.2 {}
-        assert_eq!(player.mpv.get_double("audio-delay"), Some(0.0));
-        assert_ne!(player.mpv.picture_lag.load(Ordering::Relaxed), 0);
+        let _ = jump.set(player.mpv.jump.clone());
+        let (dir, [video, ..]) = media("seek");
+        let next = |last: Option<std::time::Instant>| {
+            let new = noticed.recv_timeout(Duration::from_secs(10)).expect("it is heard of");
+            assert!(new.at > last && !new.over, "a new one, not played on from yet");
+            let by = std::time::Instant::now() + Duration::from_secs(10);
+            while !player.mpv.jump.lock().unwrap().over {
+                assert!(std::time::Instant::now() < by, "it plays on");
+                thread::sleep(Duration::from_millis(1));
+            }
+            new.at
+        };
+        player.load(&video, None).unwrap();
+        let opened = next(None);
+        player.seek_exact(2.0).unwrap();
+        next(opened);
         drop(player);
         let _ = std::fs::remove_dir_all(dir);
     }

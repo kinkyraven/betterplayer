@@ -20,7 +20,7 @@ pub(crate) enum Draw {
 
 const DEBOUNCE: Duration = Duration::from_millis(400);
 const IN_FLIGHT: usize = 2;
-const WINDOW: u32 = 48;
+const WINDOW: Duration = Duration::from_secs(3);
 const KEEPS_UP: f64 = 0.75;
 const UNCOUNTED: u32 = 24;
 const PAUSE: Duration = Duration::from_millis(500);
@@ -322,6 +322,7 @@ impl Flight {
 #[derive(Default)]
 struct Pace {
     uncounted: u32,
+    since: Option<Instant>,
     came: u32,
     shown: u32,
     delays: Vec<f64>,
@@ -334,8 +335,10 @@ impl Pace {
         counts
     }
 
-    fn judged(&mut self) -> Option<f64> {
-        if self.came < WINDOW { return None; }
+    fn judged(&mut self, at: Instant) -> Option<f64> {
+        if self.came == 0 { self.since = Some(at); }
+        if at.saturating_duration_since(self.since?) < WINDOW { return None; }
+        self.since = Some(at);
         Some(std::mem::take(&mut self.shown) as f64 / std::mem::take(&mut self.came) as f64)
     }
 
@@ -462,7 +465,7 @@ impl DlssRender {
             self.pace = Pace::default();
         }
         self.flight.due(Some(at));
-        if self.pace.judged().is_some_and(|share| share < KEEPS_UP) {
+        if self.pace.judged(at).is_some_and(|share| share < KEEPS_UP) {
             self.fail("DLSS cannot keep up with this video's frame rate; using Sharp. Turn DLSS off and on to retry".into());
         }
     }
@@ -793,19 +796,43 @@ mod tests {
         assert!(flight.settled() && flight.complete(2).is_none());
     }
 
-    #[test]
-    fn sharp_takes_over_by_the_share_of_pictures_shown() {
-        for (every, keeps) in [(1, true), (3, false)] {
-            let (mut render, events, _wakes) = playing();
-            for n in 1..=UNCOUNTED + 2 * WINDOW {
-                let serial = came(&mut render, Duration::from_millis(50));
-                if every == 1 || n % every != 0 {
-                    finish(&events, serial);
-                    shown(&mut render);
+    fn play(render: &mut DlssRender, events: &mpsc::Sender<WorkerEvent>, from: Instant, fps: u32, secs: u32, answers: impl Fn(u32) -> bool) -> Option<f64> {
+        for n in 0..fps * secs {
+            render.new_frame(from + Duration::from_secs(1) * n / fps);
+            if render.failure.is_some() { return Some(n as f64 / fps as f64); }
+            render.drew();
+            render.flight.next();
+            if answers(n) {
+                for _ in 0..2 {
+                    for picture in &render.flight.out { finish(events, picture.serial); }
+                    render.poll();
+                    render.flight.next();
                 }
+                shown(render);
             }
-            assert_eq!(render.failure.is_none(), keeps, "{:?}", render.failure);
-            assert!(keeps || render.failure.as_deref().is_some_and(|f| f.contains("cannot keep up")));
+        }
+        None
+    }
+
+    #[test]
+    fn one_hiccup_keeps_dlss_and_a_lasting_shortage_does_not() {
+        let from = Instant::now() - Duration::from_secs(15);
+        for fps in [24, 30, 60] {
+            for start in (2 * fps..6 * fps).step_by(fps as usize / 4) {
+                for ms in [300, 500] {
+                    let (mut render, events, _wakes) = playing();
+                    let over = play(&mut render, &events, from, fps, 12, |n| !(start..start + fps * ms / 1000).contains(&n));
+                    assert_eq!(over, None, "{fps} fps, {ms} ms from picture {start}");
+                }
+                let (mut render, events, _wakes) = playing();
+                let over = play(&mut render, &events, from, fps, 14, |n| n < start || n % 3 != 0);
+                let after = over.expect("it never keeps up again") - start as f64 / fps as f64;
+                assert!(after <= 2.0 * WINDOW.as_secs_f64() + 0.1, "{fps} fps from picture {start}: {after} s");
+                assert!(render.failure.as_deref().is_some_and(|f| f.contains("cannot keep up")));
+            }
+            let (mut render, events, _wakes) = playing();
+            let over = play(&mut render, &events, from, fps, 14, |n| n % 3 != 0).expect("it never keeps up");
+            assert!(over <= 4.1, "{fps} fps from the start: {over} s");
         }
     }
 
@@ -855,25 +882,15 @@ mod tests {
     fn the_first_pictures_after_a_start_a_seek_or_a_pause_do_not_count() {
         for after in ["start", "seek", "pause"] {
             let (mut render, events, _wakes) = playing();
+            let mut at = Instant::now();
             if after != "start" {
-                for _ in 0..UNCOUNTED + WINDOW / 2 {
-                    let serial = came(&mut render, Duration::ZERO);
-                    finish(&events, serial);
-                    shown(&mut render);
-                }
-                assert_eq!(render.pace.came, WINDOW / 2);
+                assert_eq!(play(&mut render, &events, at, 24, 2, |_| true), None);
+                at += Duration::from_secs(2);
             }
-            if after == "seek" { seek(&render, Instant::now()); }
-            if after == "pause" { render.last = Instant::now().checked_sub(2 * PAUSE); }
-            for _ in 0..UNCOUNTED { came(&mut render, Duration::ZERO); }
-            render.flight.clear();
-            for _ in 0..=WINDOW {
-                let serial = came(&mut render, Duration::ZERO);
-                finish(&events, serial);
-                shown(&mut render);
-            }
-            assert!(render.failure.is_none(), "{after}: {:?}", render.failure);
-            assert_eq!(render.pace.came, 1, "{after}: a window was judged");
+            if after == "seek" { seek(&render, at - Duration::from_millis(1)); }
+            if after == "pause" { at += 2 * PAUSE; }
+            assert_eq!(play(&mut render, &events, at, 24, 5, |n| n >= UNCOUNTED), None, "{after}");
+            assert!(render.pace.came < 2 * UNCOUNTED, "{after}: a window was judged");
         }
     }
 
